@@ -1,6 +1,6 @@
-package com.example.frostedwidgets.ui.main
+package com.example.spotifywidgets.ui.main
 
-import com.example.frostedwidgets.data.DataRepository
+import com.example.spotifywidgets.data.DataRepository
 import junit.framework.TestCase.assertEquals
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first

@@ -5,10 +5,10 @@ plugins {
 }
 
 android {
-    namespace = "com.example.frostedwidgets"
+    namespace = "com.example.spotifywidgets"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.example.frostedwidgets"
+        applicationId = "com.example.spotifywidgets"
         minSdk = 24
         targetSdk = 36
         versionCode = 1

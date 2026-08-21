@@ -1,4 +1,4 @@
-package com.example.frostedwidgets.theme
+package com.example.spotifywidgets.theme
 
 import androidx.compose.ui.graphics.Color
 

@@ -1,4 +1,4 @@
-package com.example.frostedwidgets
+package com.example.spotifywidgets
 
 import android.app.Notification
 import android.appwidget.AppWidgetManager
@@ -52,7 +52,7 @@ class SpotifyNotificationService : NotificationListenerService() {
     private val widgetActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                "com.example.frostedwidgets.DIRECT_PLAY_PAUSE" -> {
+                "com.example.spotifywidgets.DIRECT_PLAY_PAUSE" -> {
                     if (mediaController != null && mediaController?.playbackState != null) {
                         if (mediaController?.playbackState?.state == PlaybackState.STATE_PLAYING) {
                             mediaController?.transportControls?.pause()
@@ -65,7 +65,7 @@ class SpotifyNotificationService : NotificationListenerService() {
                         audioManager?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
                     }
                 }
-                "com.example.frostedwidgets.DIRECT_NEXT" -> {
+                "com.example.spotifywidgets.DIRECT_NEXT" -> {
                     if (mediaController != null) {
                         mediaController?.transportControls?.skipToNext()
                     } else {
@@ -74,7 +74,7 @@ class SpotifyNotificationService : NotificationListenerService() {
                         audioManager?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_NEXT))
                     }
                 }
-                "com.example.frostedwidgets.DIRECT_PREVIOUS" -> {
+                "com.example.spotifywidgets.DIRECT_PREVIOUS" -> {
                     if (mediaController != null) {
                         mediaController?.transportControls?.skipToPrevious()
                     } else {
@@ -90,9 +90,9 @@ class SpotifyNotificationService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         val filter = IntentFilter().apply {
-            addAction("com.example.frostedwidgets.DIRECT_PLAY_PAUSE")
-            addAction("com.example.frostedwidgets.DIRECT_NEXT")
-            addAction("com.example.frostedwidgets.DIRECT_PREVIOUS")
+            addAction("com.example.spotifywidgets.DIRECT_PLAY_PAUSE")
+            addAction("com.example.spotifywidgets.DIRECT_NEXT")
+            addAction("com.example.spotifywidgets.DIRECT_PREVIOUS")
         }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(widgetActionReceiver, filter, 2) // 2 is Context.RECEIVER_EXPORTED

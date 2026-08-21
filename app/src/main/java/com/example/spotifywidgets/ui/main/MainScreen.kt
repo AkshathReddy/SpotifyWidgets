@@ -1,4 +1,4 @@
-package com.example.frostedwidgets.ui.main
+package com.example.spotifywidgets.ui.main
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
@@ -9,8 +9,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
-import com.example.frostedwidgets.data.DefaultDataRepository
-import com.example.frostedwidgets.theme.FrostedWidgetsTheme
+import com.example.spotifywidgets.data.DefaultDataRepository
+import com.example.spotifywidgets.theme.spotifywidgetsTheme
 
 @Composable
 fun MainScreen(
@@ -45,11 +45,11 @@ fun Greeting(name: String, modifier: Modifier = Modifier) {
 @Preview(showBackground = true)
 @Composable
 fun MainScreenPreview() {
-  FrostedWidgetsTheme { MainScreen(listOf("Android")) }
+  spotifywidgetsTheme { MainScreen(listOf("Android")) }
 }
 
 @Preview(showBackground = true, widthDp = 340)
 @Composable
 fun MainScreenPortraitPreview() {
-  FrostedWidgetsTheme { MainScreen(listOf("Android")) }
+  spotifywidgetsTheme { MainScreen(listOf("Android")) }
 }

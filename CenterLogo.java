@@ -9,7 +9,7 @@ public class CenterLogo {
     public static void main(String[] args) throws Exception {
         String imgPath = "C:\\Users\\stupi\\.gemini\\antigravity\\brain\\2f41191c-75bb-4d16-a26b-a5986b69c543\\media__1783186697333.jpg";
         String drawableDir = "C:\\Users\\stupi\\.gemini\\antigravity\\scratch\\FrostedWidgets\\app\\src\\main\\res\\drawable";
-        String mipmapDir = "C:\\Users\\stupi\\.gemini\\antigravity\\scratch\\FrostedWidgets\\app\\src\\main\\res\\mipmap-xxxhdpi";
+        String mipmapDir = "C:\\Users\\stupi\\.gemini\antigravity\\scratch\\FrostedWidgets\\app\\src\\main\\res\\mipmap-xxxhdpi";
         new File(drawableDir).mkdirs();
         new File(mipmapDir).mkdirs();
 

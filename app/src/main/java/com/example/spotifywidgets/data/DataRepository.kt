@@ -1,4 +1,4 @@
-package com.example.frostedwidgets.data
+package com.example.spotifywidgets.data
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow

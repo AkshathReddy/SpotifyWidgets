@@ -1,9 +1,9 @@
-package com.example.frostedwidgets.ui.main
+package com.example.spotifywidgets.ui.main
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.frostedwidgets.data.DataRepository
-import com.example.frostedwidgets.ui.main.MainScreenUiState.Success
+import com.example.spotifywidgets.data.DataRepository
+import com.example.spotifywidgets.ui.main.MainScreenUiState.Success
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch

@@ -1,4 +1,4 @@
-package com.example.frostedwidgets
+package com.example.spotifywidgets
 
 import androidx.navigation3.runtime.NavKey
 import kotlinx.serialization.Serializable

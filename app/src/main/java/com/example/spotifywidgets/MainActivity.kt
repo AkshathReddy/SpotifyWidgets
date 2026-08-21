@@ -1,4 +1,4 @@
-package com.example.frostedwidgets
+package com.example.spotifywidgets
 
 import android.content.ComponentName
 import android.content.Intent
@@ -17,13 +17,13 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.example.frostedwidgets.theme.FrostedWidgetsTheme
+import com.example.spotifywidgets.theme.spotifywidgetsTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            FrostedWidgetsTheme {
+            spotifywidgetsTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background

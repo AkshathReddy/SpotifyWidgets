@@ -1,4 +1,4 @@
-package com.example.frostedwidgets
+package com.example.spotifywidgets
 
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
@@ -75,17 +75,17 @@ class SpotifyWidgetProvider : AppWidgetProvider() {
 
     companion object {
         fun setupIntents(context: Context, views: RemoteViews) {
-            val playIntent = Intent("com.example.frostedwidgets.DIRECT_PLAY_PAUSE")
+            val playIntent = Intent("com.example.spotifywidgets.DIRECT_PLAY_PAUSE")
             playIntent.setPackage(context.packageName)
             val playPending = PendingIntent.getBroadcast(context, 0, playIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             views.setOnClickPendingIntent(R.id.btn_play_pause, playPending)
 
-            val nextIntent = Intent("com.example.frostedwidgets.DIRECT_NEXT")
+            val nextIntent = Intent("com.example.spotifywidgets.DIRECT_NEXT")
             nextIntent.setPackage(context.packageName)
             val nextPending = PendingIntent.getBroadcast(context, 0, nextIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             views.setOnClickPendingIntent(R.id.btn_next, nextPending)
 
-            val prevIntent = Intent("com.example.frostedwidgets.DIRECT_PREVIOUS")
+            val prevIntent = Intent("com.example.spotifywidgets.DIRECT_PREVIOUS")
             prevIntent.setPackage(context.packageName)
             val prevPending = PendingIntent.getBroadcast(context, 0, prevIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             views.setOnClickPendingIntent(R.id.btn_prev, prevPending)
