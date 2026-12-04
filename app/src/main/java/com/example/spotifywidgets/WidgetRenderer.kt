@@ -28,6 +28,7 @@ import androidx.core.graphics.ColorUtils
 import androidx.palette.graphics.Palette
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -272,6 +273,7 @@ object WidgetRenderer {
         positionMs: Long,
         durationMs: Long,
         wavePhase: Float,
+        bgPhase: Float = 0f,
         settings: WidgetSettings
     ): WidgetColors {
         val (widthDp, heightDp) = getWidgetSizeDp(context, appWidgetManager, appWidgetId)
@@ -283,14 +285,48 @@ object WidgetRenderer {
         val density = context.resources.displayMetrics.density
         val densityDpi = context.resources.displayMetrics.densityDpi
 
+        val wallpaperSource = if (settings.gradientStyle == GradientStyle.GLASSY_WALLPAPER) {
+            WallpaperBackdropHelper.loadWallpaperSource(context).bitmap
+        } else {
+            null
+        }
+        val wallpaperCrop = if (wallpaperSource != null) {
+            val dm = context.resources.displayMetrics
+            val blurW = 128
+            val aspectH = (128f * (heightDp / widthDp.coerceAtLeast(1f))).roundToInt().coerceIn(48, 256)
+            WallpaperBackdropHelper.cropWallpaperSlice(
+                wallpaper = wallpaperSource,
+                screenW = dm.widthPixels,
+                screenH = dm.heightPixels,
+                widgetWidthPx = widthDp * density,
+                widgetHeightPx = heightDp * density,
+                offsetX = settings.wallpaperOffsetX,
+                offsetY = settings.wallpaperOffsetY,
+                targetOutW = blurW,
+                targetOutH = aspectH
+            )
+        } else {
+            null
+        }
+
+        val effectiveColors = if (wallpaperCrop != null) {
+            adaptColorsForBackdrop(colors, WallpaperBackdropHelper.isBitmapDark(wallpaperCrop))
+        } else {
+            colors
+        }
+
         val bgBitmap = createBackgroundBitmap(
             widthDp = widthDp,
             heightDp = heightDp,
             density = density,
             densityDpi = densityDpi,
             cornerRadiusDp = settings.cornerRadiusDp,
-            colors = colors,
-            style = settings.gradientStyle
+            colors = effectiveColors,
+            style = settings.gradientStyle,
+            albumArt = albumArt,
+            bgPhase = bgPhase,
+            wallpaperCrop = wallpaperCrop,
+            wallpaperBlurStrength = settings.wallpaperBlurStrength
         )
         views.setImageViewBitmap(R.id.background_image, bgBitmap)
 
@@ -337,7 +373,7 @@ object WidgetRenderer {
                 sizeDp = centerBtnDp,
                 density = density,
                 densityDpi = densityDpi,
-                buttonColor = colors.buttonColor,
+                buttonColor = effectiveColors.buttonColor,
                 style = settings.buttonStyle
             )
         )
@@ -350,7 +386,7 @@ object WidgetRenderer {
                     sizeDp = sideBtnDp,
                     density = density,
                     densityDpi = densityDpi,
-                    buttonColor = colors.buttonColor,
+                    buttonColor = effectiveColors.buttonColor,
                     style = settings.buttonStyle
                 )
             )
@@ -361,7 +397,7 @@ object WidgetRenderer {
                     sizeDp = sideBtnDp,
                     density = density,
                     densityDpi = densityDpi,
-                    buttonColor = colors.buttonColor,
+                    buttonColor = effectiveColors.buttonColor,
                     style = settings.buttonStyle
                 )
             )
@@ -383,8 +419,8 @@ object WidgetRenderer {
                 densityDpi = densityDpi,
                 title = title,
                 artist = artist,
-                titleColor = colors.textColor,
-                artistColor = colors.subTextColor
+                titleColor = effectiveColors.textColor,
+                artistColor = effectiveColors.subTextColor
             )
             views.setImageViewBitmap(R.id.text_image, textBitmap)
             views.setContentDescription(R.id.text_image, "$title, $artist")
@@ -392,75 +428,117 @@ object WidgetRenderer {
             views.setViewVisibility(R.id.text_image, View.GONE)
             views.setViewVisibility(R.id.text_container, View.VISIBLE)
             views.setTextViewText(R.id.track_name, title)
-            views.setTextColor(R.id.track_name, colors.textColor)
+            views.setTextColor(R.id.track_name, effectiveColors.textColor)
             if (bucket != WidgetSizeBucket.TINY) {
                 views.setTextViewText(R.id.artist_name, artist)
-                views.setTextColor(R.id.artist_name, colors.subTextColor)
+                views.setTextColor(R.id.artist_name, effectiveColors.subTextColor)
             }
         }
 
+        val animConfig = settings.configFor(settings.progressStyle)
         applyProgressToViews(
             context = context,
             views = views,
             bucket = bucket,
             displayMode = settings.displayMode,
             widthDp = widthDp,
+            heightDp = heightDp,
             artSizeDp = artSizeDp,
+            centerBtnDp = centerBtnDp,
             density = density,
             densityDpi = densityDpi,
             showProgress = settings.showProgressBar,
             progressStyle = settings.progressStyle,
             widgetFont = settings.widgetFont,
             wavePhase = wavePhase,
+            waveHeightScale = animConfig.heightScale,
+            waveLengthScale = animConfig.lengthScale,
+            reverseFlow = animConfig.reverseFlow,
             positionMs = positionMs,
             durationMs = durationMs,
-            colors = colors,
+            colors = effectiveColors,
             includeTimestamps = true
         )
 
         SpotifyWidgetProvider.setupIntents(context, views)
         appWidgetManager.updateAppWidget(appWidgetId, views)
-        return colors
+        return effectiveColors
     }
 
-    fun updateProgressOnly(
+    fun updateTickOnly(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetId: Int,
         positionMs: Long,
         durationMs: Long,
         wavePhase: Float,
+        bgPhase: Float,
         colors: WidgetColors,
+        albumArt: Bitmap?,
         settings: WidgetSettings,
+        updateProgress: Boolean,
+        updateBackground: Boolean,
         updateTimestamps: Boolean
     ) {
-        if (!settings.showProgressBar) return
+        if (!updateProgress && !updateBackground) return
         val (widthDp, heightDp) = getWidgetSizeDp(context, appWidgetManager, appWidgetId)
         val bucket = classifySize(widthDp, heightDp)
         val layoutRes = selectLayoutRes(bucket, settings.displayMode)
         val views = RemoteViews(context.packageName, layoutRes)
         val density = context.resources.displayMetrics.density
         val densityDpi = context.resources.displayMetrics.densityDpi
-        val artSizeDp = squareArtSizeDp(bucket, widthDp, heightDp)
 
-        applyProgressToViews(
-            context = context,
-            views = views,
-            bucket = bucket,
-            displayMode = settings.displayMode,
-            widthDp = widthDp,
-            artSizeDp = artSizeDp,
-            density = density,
-            densityDpi = densityDpi,
-            showProgress = true,
-            progressStyle = settings.progressStyle,
-            widgetFont = settings.widgetFont,
-            wavePhase = wavePhase,
-            positionMs = positionMs,
-            durationMs = durationMs,
-            colors = colors,
-            includeTimestamps = updateTimestamps
-        )
+        if (updateBackground && settings.gradientStyle.isAnimated) {
+            val bgBitmap = createBackgroundBitmap(
+                widthDp = widthDp,
+                heightDp = heightDp,
+                density = density,
+                densityDpi = densityDpi,
+                cornerRadiusDp = settings.cornerRadiusDp,
+                colors = colors,
+                style = settings.gradientStyle,
+                albumArt = albumArt,
+                bgPhase = bgPhase
+            )
+            views.setImageViewBitmap(R.id.background_image, bgBitmap)
+        }
+
+        if (updateProgress && settings.showProgressBar) {
+            val artSizeDp = squareArtSizeDp(bucket, widthDp, heightDp)
+            val (_, centerBtnDp) = computeButtonSizesDp(
+                bucket = bucket,
+                displayMode = settings.displayMode,
+                widthDp = widthDp,
+                heightDp = heightDp,
+                artSizeDp = artSizeDp,
+                requestedScale = settings.buttonScale,
+                showProgressBar = true
+            )
+            val animConfig = settings.configFor(settings.progressStyle)
+            applyProgressToViews(
+                context = context,
+                views = views,
+                bucket = bucket,
+                displayMode = settings.displayMode,
+                widthDp = widthDp,
+                heightDp = heightDp,
+                artSizeDp = artSizeDp,
+                centerBtnDp = centerBtnDp,
+                density = density,
+                densityDpi = densityDpi,
+                showProgress = true,
+                progressStyle = settings.progressStyle,
+                widgetFont = settings.widgetFont,
+                wavePhase = wavePhase,
+                waveHeightScale = animConfig.heightScale,
+                waveLengthScale = animConfig.lengthScale,
+                reverseFlow = animConfig.reverseFlow,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                colors = colors,
+                includeTimestamps = updateTimestamps
+            )
+        }
 
         appWidgetManager.partiallyUpdateAppWidget(appWidgetId, views)
     }
@@ -513,7 +591,11 @@ object WidgetRenderer {
             WidgetSizeBucket.TINY -> heightDp - 16f
             WidgetSizeBucket.COMPACT_WIDE -> heightDp - 16f
             WidgetSizeBucket.MINI_TALL -> heightDp * 0.34f
-            WidgetSizeBucket.STANDARD -> if (showProgressBar) heightDp * 0.42f else heightDp * 0.56f
+            WidgetSizeBucket.STANDARD -> if (showProgressBar) {
+                heightDp * 0.42f
+            } else {
+                min(heightDp * 0.42f, (heightDp - 96f).coerceAtLeast(34f))
+            }
             WidgetSizeBucket.LARGE_WIDE,
             WidgetSizeBucket.LARGE_TALL -> 76f
         }.coerceAtLeast(24f)
@@ -795,13 +877,18 @@ object WidgetRenderer {
         bucket: WidgetSizeBucket,
         displayMode: WidgetDisplayMode,
         widthDp: Float,
+        heightDp: Float,
         artSizeDp: Float,
+        centerBtnDp: Float,
         density: Float,
         densityDpi: Int,
         showProgress: Boolean,
         progressStyle: ProgressStyle,
         widgetFont: WidgetFont,
         wavePhase: Float,
+        waveHeightScale: Float,
+        waveLengthScale: Float,
+        reverseFlow: Boolean,
         positionMs: Long,
         durationMs: Long,
         colors: WidgetColors,
@@ -809,6 +896,40 @@ object WidgetRenderer {
     ) {
         val visibility = if (showProgress) View.VISIBLE else View.GONE
         views.setViewVisibility(R.id.progress_container, visibility)
+
+        // When progress is hidden, give song details and controls wider symmetric separation
+        // inside their vertically-centered column using RemoteViews-safe LinearLayout padding.
+        val controlsTopPadDp = if (showProgress) {
+            0f
+        } else {
+            when (bucket) {
+                WidgetSizeBucket.STANDARD -> {
+                    val slack = (heightDp - 32f - 42f - centerBtnDp - 4f).coerceAtLeast(16f)
+                    val targetGap = (slack * 0.70f).coerceIn(22f, 36f)
+                    (targetGap - 2f).coerceAtLeast(18f)
+                }
+                WidgetSizeBucket.LARGE_WIDE -> {
+                    val slack = (heightDp - 40f - 44f - centerBtnDp - 4f).coerceAtLeast(16f)
+                    val targetGap = (slack * 0.56f).coerceIn(24f, 40f)
+                    (targetGap - 4f).coerceAtLeast(18f)
+                }
+                WidgetSizeBucket.LARGE_TALL -> {
+                    val slack = (heightDp - 36f - artSizeDp - 12f - 44f - centerBtnDp - 4f).coerceAtLeast(10f)
+                    val targetGap = (slack * 0.45f).coerceIn(18f, 32f)
+                    (targetGap - 4f).coerceAtLeast(12f)
+                }
+                WidgetSizeBucket.MINI_TALL -> 6f
+                else -> 0f
+            }
+        }
+        views.setViewPadding(
+            R.id.controls_container,
+            0,
+            (controlsTopPadDp * density).roundToInt(),
+            0,
+            0
+        )
+
         if (!showProgress) return
 
         val fraction = if (durationMs > 0L) {
@@ -826,13 +947,18 @@ object WidgetRenderer {
             else -> widthDp - 32f - artSizeDp - 14f
         }.coerceIn(60f, 400f)
 
-        val barAreaDp = if (bucket == WidgetSizeBucket.TINY ||
+        val isCompactBucket = (bucket == WidgetSizeBucket.TINY ||
             bucket == WidgetSizeBucket.COMPACT_WIDE ||
-            bucket == WidgetSizeBucket.MINI_TALL
-        ) {
-            11f
+            bucket == WidgetSizeBucket.MINI_TALL)
+        val baseBarAreaDp = if (isCompactBucket) 11f else 14f
+        val scalesHeight = (progressStyle == ProgressStyle.EQUALIZER_BARS ||
+            progressStyle == ProgressStyle.WAVY ||
+            progressStyle == ProgressStyle.DUAL_WAVE)
+        val maxSafeHeight = if (isCompactBucket) 17f else 30f
+        val barAreaDp = if (scalesHeight) {
+            (baseBarAreaDp * waveHeightScale).coerceIn(8f, maxSafeHeight)
         } else {
-            14f
+            baseBarAreaDp
         }
 
         val barBitmap = createProgressBarBitmap(
@@ -843,6 +969,9 @@ object WidgetRenderer {
             progressFraction = fraction,
             progressStyle = progressStyle,
             wavePhase = wavePhase,
+            waveHeightScale = waveHeightScale,
+            waveLengthScale = waveLengthScale,
+            reverseFlow = reverseFlow,
             trackColor = colors.progressTrackColor,
             fillColor = colors.progressFillColor
         )
@@ -897,6 +1026,19 @@ object WidgetRenderer {
         }
     }
 
+    private fun adaptColorsForBackdrop(colors: WidgetColors, isBackdropDark: Boolean): WidgetColors {
+        val textColor = if (isBackdropDark) Color.WHITE else Color.parseColor("#141414")
+        val subTextColor = if (isBackdropDark) Color.parseColor("#E0E0E0") else Color.parseColor("#3E3E3E")
+        val buttonColor = textColor
+        return colors.copy(
+            textColor = textColor,
+            subTextColor = subTextColor,
+            buttonColor = buttonColor,
+            progressFillColor = buttonColor,
+            progressTrackColor = ColorUtils.setAlphaComponent(textColor, 65)
+        )
+    }
+
     private fun createBackgroundBitmap(
         widthDp: Float,
         heightDp: Float,
@@ -904,13 +1046,18 @@ object WidgetRenderer {
         densityDpi: Int,
         cornerRadiusDp: Float,
         colors: WidgetColors,
-        style: GradientStyle
+        style: GradientStyle,
+        albumArt: Bitmap?,
+        bgPhase: Float,
+        wallpaperCrop: Bitmap? = null,
+        wallpaperBlurStrength: Float = WidgetPrefs.DEFAULT_WALLPAPER_BLUR
     ): Bitmap {
         var pxW = (widthDp * density).roundToInt().coerceAtLeast(1)
         var pxH = (heightDp * density).roundToInt().coerceAtLeast(1)
+        val maxCap = if (style == GradientStyle.FLOWING) 960_000 else MAX_BG_PIXELS
         val totalPixels = pxW.toLong() * pxH.toLong()
-        val scale = if (totalPixels > MAX_BG_PIXELS) {
-            sqrt(MAX_BG_PIXELS.toDouble() / totalPixels.toDouble()).toFloat()
+        val scale = if (totalPixels > maxCap) {
+            sqrt(maxCap.toDouble() / totalPixels.toDouble()).toFloat()
         } else {
             1f
         }
@@ -920,10 +1067,31 @@ object WidgetRenderer {
         val bitmap = Bitmap.createBitmap(pxW, pxH, Bitmap.Config.ARGB_8888)
         bitmap.density = (densityDpi * scale).roundToInt().coerceAtLeast(120)
         val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
-
         val w = pxW.toFloat()
         val h = pxH.toFloat()
+        val rawRadiusPx = cornerRadiusDp * density * scale
+        val clampedRadius = rawRadiusPx.coerceIn(0f, min(w, h) / 2f)
+        val roundRect = RectF(0f, 0f, w, h)
+
+        if (style.isGlassy) {
+            drawGlassyBlurBackground(
+                canvas = canvas,
+                w = w,
+                h = h,
+                density = density,
+                scale = scale,
+                clampedRadius = clampedRadius,
+                roundRect = roundRect,
+                colors = colors,
+                albumArt = albumArt,
+                style = style,
+                wallpaperCrop = wallpaperCrop,
+                wallpaperBlurStrength = wallpaperBlurStrength
+            )
+            return bitmap
+        }
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
         paint.shader = when (style) {
             GradientStyle.DIAGONAL_CLASSIC -> LinearGradient(
                 0f, 0f, w, h,
@@ -955,12 +1123,270 @@ object WidgetRenderer {
                 w * 0.5f, h * 0.5f, max(w, h) * 0.72f,
                 colors.color2, manipulateColor(colors.color3, 0.45f), Shader.TileMode.CLAMP
             )
+            GradientStyle.FLOWING -> {
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val span = max(w, h) * 0.65f
+                val dx = cos(bgPhase) * span
+                val dy = sin(bgPhase) * span
+                LinearGradient(
+                    cx - dx, cy - dy, cx + dx, cy + dy,
+                    intArrayOf(colors.color3, colors.color1, colors.color2),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            GradientStyle.GLASSY_BLUR,
+            GradientStyle.GLASSY_GAUSSIAN,
+            GradientStyle.GLASSY_WALLPAPER -> LinearGradient(
+                0f, 0f, w, h, colors.color1, colors.color2, Shader.TileMode.CLAMP
+            )
         }
 
-        val rawRadiusPx = cornerRadiusDp * density * scale
-        val clampedRadius = rawRadiusPx.coerceIn(0f, min(w, h) / 2f)
-        canvas.drawRoundRect(RectF(0f, 0f, w, h), clampedRadius, clampedRadius, paint)
+        canvas.drawRoundRect(roundRect, clampedRadius, clampedRadius, paint)
+
+        if (style == GradientStyle.FLOWING) {
+            val orbX = w * (0.5f + 0.30f * cos(bgPhase * 1.0 + 0.8).toFloat())
+            val orbY = h * (0.5f + 0.26f * sin(bgPhase * 2.0).toFloat())
+            val orbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    orbX, orbY, max(w, h) * 0.58f,
+                    ColorUtils.setAlphaComponent(colors.color2, 115),
+                    Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+                )
+            }
+            val clipPath = Path().apply {
+                addRoundRect(roundRect, clampedRadius, clampedRadius, Path.Direction.CW)
+            }
+            canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawRect(roundRect, orbPaint)
+            canvas.restore()
+        }
+
         return bitmap
+    }
+
+    private fun drawGlassyBlurBackground(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        density: Float,
+        scale: Float,
+        clampedRadius: Float,
+        roundRect: RectF,
+        colors: WidgetColors,
+        albumArt: Bitmap?,
+        style: GradientStyle,
+        wallpaperCrop: Bitmap?,
+        wallpaperBlurStrength: Float
+    ) {
+        val clipPath = Path().apply {
+            addRoundRect(roundRect, clampedRadius, clampedRadius, Path.Direction.CW)
+        }
+        canvas.save()
+        canvas.clipPath(clipPath)
+
+        val isWallpaperReady = (style == GradientStyle.GLASSY_WALLPAPER && wallpaperCrop != null)
+        val blurredBitmap: Bitmap? = when {
+            isWallpaperReady -> {
+                val r = (12f * wallpaperBlurStrength).roundToInt().coerceIn(4, 24)
+                val s = (6.0f * wallpaperBlurStrength).coerceIn(2.0f, 12.0f)
+                gaussianBlur(wallpaperCrop, radius = r, sigma = s)
+            }
+            albumArt != null -> {
+                if (style == GradientStyle.GLASSY_GAUSSIAN || style == GradientStyle.GLASSY_WALLPAPER) {
+                    val blurW = 128
+                    val blurH = (128f * (h / w)).roundToInt().coerceIn(48, 256)
+                    val smallCropped = centerCropBitmap(albumArt, blurW, blurH)
+                    gaussianBlur(smallCropped, radius = 12, sigma = 6.0f)
+                } else {
+                    val blurW = 64
+                    val blurH = (64f * (h / w)).roundToInt().coerceIn(24, 128)
+                    val smallCropped = centerCropBitmap(albumArt, blurW, blurH)
+                    fastBoxBlur(smallCropped, radius = 6, passes = 3)
+                }
+            }
+            else -> null
+        }
+
+        if (blurredBitmap != null) {
+            val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+            canvas.drawBitmap(blurredBitmap, null, roundRect, bmpPaint)
+        } else {
+            val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+                shader = LinearGradient(0f, 0f, w, h, colors.color1, colors.color2, Shader.TileMode.CLAMP)
+            }
+            canvas.drawRect(roundRect, fallbackPaint)
+        }
+
+        val scrimColor = if (isWallpaperReady) {
+            if (ColorUtils.calculateLuminance(colors.textColor) > 0.5) {
+                Color.argb(64, 12, 16, 22)
+            } else {
+                Color.argb(84, 255, 255, 255)
+            }
+        } else if (ColorUtils.calculateLuminance(colors.textColor) > 0.5) {
+            ColorUtils.setAlphaComponent(colors.color3, 125)
+        } else {
+            ColorUtils.setAlphaComponent(Color.WHITE, 95)
+        }
+        canvas.drawColor(scrimColor)
+
+        val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, w * 0.85f, h * 0.85f,
+                Color.argb(48, 255, 255, 255),
+                Color.argb(6, 255, 255, 255),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(roundRect, sheenPaint)
+        canvas.restore()
+
+        val borderStroke = (1.25f * density * scale).coerceAtLeast(1.5f)
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.style = Paint.Style.STROKE
+            strokeWidth = borderStroke
+            shader = LinearGradient(
+                0f, 0f, w, h,
+                Color.argb(120, 255, 255, 255),
+                Color.argb(42, 255, 255, 255),
+                Shader.TileMode.CLAMP
+            )
+        }
+        val inset = borderStroke / 2f
+        canvas.drawRoundRect(
+            RectF(inset, inset, w - inset, h - inset),
+            (clampedRadius - inset).coerceAtLeast(0f),
+            (clampedRadius - inset).coerceAtLeast(0f),
+            borderPaint
+        )
+    }
+
+    private fun fastBoxBlur(source: Bitmap, radius: Int, passes: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        val temp = IntArray(w * h)
+        val div = radius * 2 + 1
+
+        repeat(passes) {
+            for (y in 0 until h) {
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    for (k in -radius..radius) {
+                        val sx = (x + k).coerceIn(0, w - 1)
+                        val c = pixels[rowOff + sx]
+                        rSum += (c shr 16) and 0xFF
+                        gSum += (c shr 8) and 0xFF
+                        bSum += c and 0xFF
+                    }
+                    temp[rowOff + x] = (0xFF shl 24) or
+                        ((rSum / div) shl 16) or
+                        ((gSum / div) shl 8) or
+                        (bSum / div)
+                }
+            }
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    for (k in -radius..radius) {
+                        val sy = (y + k).coerceIn(0, h - 1)
+                        val c = temp[sy * w + x]
+                        rSum += (c shr 16) and 0xFF
+                        gSum += (c shr 8) and 0xFF
+                        bSum += c and 0xFF
+                    }
+                    pixels[y * w + x] = (0xFF shl 24) or
+                        ((rSum / div) shl 16) or
+                        ((gSum / div) shl 8) or
+                        (bSum / div)
+                }
+            }
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    internal fun gaussianBlur(source: Bitmap, radius: Int, sigma: Float): Bitmap {
+        val w = source.width
+        val h = source.height
+        val srcPixels = IntArray(w * h)
+        source.getPixels(srcPixels, 0, w, 0, 0, w, h)
+
+        val kernelSize = radius * 2 + 1
+        val kernel = FloatArray(kernelSize)
+        var kernelSum = 0f
+        val twoSigmaSq = 2f * sigma * sigma
+        for (i in -radius..radius) {
+            val weight = exp(-(i * i) / twoSigmaSq)
+            kernel[i + radius] = weight
+            kernelSum += weight
+        }
+        for (i in 0 until kernelSize) {
+            kernel[i] /= kernelSum
+        }
+
+        val tempR = FloatArray(w * h)
+        val tempG = FloatArray(w * h)
+        val tempB = FloatArray(w * h)
+
+        // Horizontal separable Gaussian pass in float space
+        for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+                var rAcc = 0f
+                var gAcc = 0f
+                var bAcc = 0f
+                for (k in -radius..radius) {
+                    val sx = (x + k).coerceIn(0, w - 1)
+                    val c = srcPixels[rowOff + sx]
+                    val wt = kernel[k + radius]
+                    rAcc += ((c shr 16) and 0xFF) * wt
+                    gAcc += ((c shr 8) and 0xFF) * wt
+                    bAcc += (c and 0xFF) * wt
+                }
+                tempR[rowOff + x] = rAcc
+                tempG[rowOff + x] = gAcc
+                tempB[rowOff + x] = bAcc
+            }
+        }
+
+        // Vertical separable Gaussian pass
+        val outPixels = IntArray(w * h)
+        for (x in 0 until w) {
+            for (y in 0 until h) {
+                var rAcc = 0f
+                var gAcc = 0f
+                var bAcc = 0f
+                for (k in -radius..radius) {
+                    val sy = (y + k).coerceIn(0, h - 1)
+                    val idx = sy * w + x
+                    val wt = kernel[k + radius]
+                    rAcc += tempR[idx] * wt
+                    gAcc += tempG[idx] * wt
+                    bAcc += tempB[idx] * wt
+                }
+                val ri = rAcc.roundToInt().coerceIn(0, 255)
+                val gi = gAcc.roundToInt().coerceIn(0, 255)
+                val bi = bAcc.roundToInt().coerceIn(0, 255)
+                outPixels[y * w + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+            }
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(outPixels, 0, w, 0, 0, w, h)
+        return out
     }
 
     private fun createSquareArtBitmap(
@@ -1069,6 +1495,9 @@ object WidgetRenderer {
         progressFraction: Float,
         progressStyle: ProgressStyle,
         wavePhase: Float,
+        waveHeightScale: Float,
+        waveLengthScale: Float,
+        reverseFlow: Boolean,
         trackColor: Int,
         fillColor: Int
     ): Bitmap {
@@ -1083,16 +1512,26 @@ object WidgetRenderer {
         val canvas = Canvas(bitmap)
         val clampedFraction = progressFraction.coerceIn(0f, 1f)
         val centerY = pxH / 2f
+        val signedPhase = if (reverseFlow) -wavePhase else wavePhase
 
         when (progressStyle) {
             ProgressStyle.WAVY -> {
-                drawSineWaveBar(canvas, pxW, pxH, centerY, effDensity, clampedFraction, wavePhase, trackColor, fillColor, dual = false)
+                drawSineWaveBar(
+                    canvas, pxW, pxH, centerY, effDensity, clampedFraction,
+                    signedPhase, waveHeightScale, waveLengthScale, trackColor, fillColor, dual = false
+                )
             }
             ProgressStyle.DUAL_WAVE -> {
-                drawSineWaveBar(canvas, pxW, pxH, centerY, effDensity, clampedFraction, wavePhase, trackColor, fillColor, dual = true)
+                drawSineWaveBar(
+                    canvas, pxW, pxH, centerY, effDensity, clampedFraction,
+                    signedPhase, waveHeightScale, waveLengthScale, trackColor, fillColor, dual = true
+                )
             }
             ProgressStyle.EQUALIZER_BARS -> {
-                drawSmoothWaveformBars(canvas, pxW, pxH, centerY, effDensity, clampedFraction, wavePhase, trackColor, fillColor)
+                drawSmoothWaveformBars(
+                    canvas, pxW, pxH, centerY, effDensity, clampedFraction,
+                    signedPhase, waveLengthScale, trackColor, fillColor
+                )
             }
             ProgressStyle.SHIMMER -> {
                 val barH = (4.2f * effDensity).coerceAtLeast(3f)
@@ -1105,7 +1544,8 @@ object WidgetRenderer {
                     val fillW = (pxW * clampedFraction).coerceAtLeast(barH)
                     val baseFill = ColorUtils.setAlphaComponent(fillColor, 200)
                     val highlight = ColorUtils.blendARGB(fillColor, Color.WHITE, 0.72f)
-                    val sweepNorm = (wavePhase / (2f * PI.toFloat())).coerceIn(0f, 1f)
+                    val baseSweep = (wavePhase / (2f * PI.toFloat())).coerceIn(0f, 1f)
+                    val sweepNorm = if (reverseFlow) 1f - baseSweep else baseSweep
                     val cometCenter = (fillW + 24f * effDensity) * sweepNorm - 12f * effDensity
                     val cometSpan = (fillW * 0.35f).coerceIn(18f * effDensity, 54f * effDensity)
                     paint.shader = LinearGradient(
@@ -1167,7 +1607,8 @@ object WidgetRenderer {
         centerY: Float,
         effDensity: Float,
         clampedFraction: Float,
-        wavePhase: Float,
+        signedPhase: Float,
+        waveLengthScale: Float,
         trackColor: Int,
         fillColor: Int
     ) {
@@ -1175,9 +1616,10 @@ object WidgetRenderer {
         val slotW = pxW.toFloat() / barCount
         val barW = (slotW * 0.50f).coerceAtLeast(2.2f)
         val maxBarH = pxH * 0.90f
-        val minBarH = (2.4f * effDensity).coerceAtLeast(2.4f)
-        val unplayedBarH = (3.0f * effDensity).coerceAtLeast(2.8f)
+        val minBarH = barW
+        val uniformDotH = barW
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val freqScale = 1.0 / waveLengthScale.coerceIn(WidgetPrefs.MIN_WAVE_LENGTH_SCALE, WidgetPrefs.MAX_WAVE_LENGTH_SCALE)
 
         val exactPlayhead = clampedFraction * (barCount - 1)
         val activeIdx = floor(exactPlayhead).toInt()
@@ -1187,34 +1629,34 @@ object WidgetRenderer {
             val cx = (i + 0.5f) * slotW
             val r = barW / 2f
 
-            // Integer harmonic multiples (1*wavePhase, 2*wavePhase) wrap seamlessly at 2*PI with zero stutter
-            val p1 = sin(wavePhase - i * 0.34)
-            val p2 = sin(2.0 * wavePhase + i * 0.21)
-            val p3 = cos(wavePhase + i * 0.52)
-            val smoothEnvelope = ((0.45 * p1 + 0.35 * p2 + 0.20 * p3 + 1.0) * 0.5)
+            // Coherent traveling harmonics: +signedPhase scrolls right-to-left, -signedPhase reverses left-to-right
+            val p1 = sin(signedPhase + i * 0.34 * freqScale)
+            val p2 = sin(2.0 * signedPhase + i * 0.21 * freqScale)
+            val p3 = cos(signedPhase + i * 0.52 * freqScale)
+            val smoothEnvelope = ((0.48 * p1 + 0.32 * p2 + 0.20 * p3 + 1.0) * 0.5)
                 .toFloat()
                 .coerceIn(0.08f, 1f)
 
-            val barH: Float
             if (i <= activeIdx) {
                 val edgeTaper = if (i == activeIdx) (0.65f + 0.35f * headFrac) else 1f
-                barH = minBarH + (maxBarH - minBarH) * smoothEnvelope * edgeTaper
+                val barH = minBarH + (maxBarH - minBarH) * smoothEnvelope * edgeTaper
                 paint.color = fillColor
+                canvas.drawRoundRect(
+                    RectF(cx - r, centerY - barH / 2f, cx + r, centerY + barH / 2f),
+                    r, r, paint
+                )
             } else if (i == activeIdx + 1 && headFrac > 0.1f) {
-                val blendH = unplayedBarH + (maxBarH * smoothEnvelope - unplayedBarH) * headFrac * 0.45f
-                barH = blendH
+                val barH = uniformDotH + (maxBarH * smoothEnvelope - uniformDotH) * headFrac * 0.45f
                 paint.color = ColorUtils.blendARGB(trackColor, fillColor, headFrac * 0.5f)
+                canvas.drawRoundRect(
+                    RectF(cx - r, centerY - barH / 2f, cx + r, centerY + barH / 2f),
+                    r, r, paint
+                )
             } else {
-                // Subtle static unplayed waveform silhouette
-                val quietProfile = 0.72f + 0.28f * sin(i * 0.75).toFloat()
-                barH = unplayedBarH * quietProfile
+                // Crisp true circles for unplayed dots
                 paint.color = trackColor
+                canvas.drawCircle(cx, centerY, r, paint)
             }
-
-            canvas.drawRoundRect(
-                RectF(cx - r, centerY - barH / 2f, cx + r, centerY + barH / 2f),
-                r, r, paint
-            )
         }
     }
 
@@ -1226,6 +1668,8 @@ object WidgetRenderer {
         effDensity: Float,
         clampedFraction: Float,
         wavePhase: Float,
+        waveHeightScale: Float,
+        waveLengthScale: Float,
         trackColor: Int,
         fillColor: Int,
         dual: Boolean
@@ -1249,8 +1693,8 @@ object WidgetRenderer {
         }
 
         if (clampedFraction > 0.005f) {
-            val amplitude = (3.1f * effDensity).coerceAtMost(pxH * 0.35f)
-            val wavelength = (17f * effDensity).coerceAtLeast(14f)
+            val amplitude = (3.1f * effDensity * waveHeightScale).coerceAtMost(pxH * 0.42f)
+            val wavelength = (17f * effDensity * waveLengthScale).coerceAtLeast(6f * effDensity)
             val taperWidth = 4.5f * effDensity
             val step = max(1f, effDensity * 0.6f)
 

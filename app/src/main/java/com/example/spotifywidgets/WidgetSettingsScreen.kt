@@ -4,31 +4,38 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -36,6 +43,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -48,24 +56,34 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -85,6 +103,12 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
 
     var settings by remember { mutableStateOf(WidgetPrefs.load(context)) }
     var hasNotificationAccess by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
+    var wallpaperError by remember { mutableStateOf<String?>(null) }
+
+    var expandLayout by rememberSaveable { mutableStateOf(false) }
+    var expandControls by rememberSaveable { mutableStateOf(false) }
+    var expandProgress by rememberSaveable { mutableStateOf(false) }
+    var expandBackground by rememberSaveable { mutableStateOf(false) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -104,12 +128,30 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
         }
     }
 
+    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (WallpaperBackdropHelper.saveCustomWallpaperFromUri(context, uri)) {
+            wallpaperError = null
+            val latest = WidgetPrefs.load(context)
+            applySettings(
+                latest.copy(
+                    gradientStyle = GradientStyle.GLASSY_WALLPAPER,
+                    wallpaperVersion = System.currentTimeMillis()
+                )
+            )
+        } else {
+            wallpaperError = "Could not load that image. Please try another screenshot or wallpaper file."
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
             text = "Spotify Widgets",
@@ -131,94 +173,54 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
         )
         WidgetLivePreview(settings = settings)
 
-        // Display Mode (Square vs Left 1/3rd)
-        SectionCard(title = "Album Display Layout") {
-            WidgetDisplayMode.entries.forEach { mode ->
-                val selected = settings.displayMode == mode
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { applySettings(settings.copy(displayMode = mode)) }
-                        .padding(vertical = 8.dp, horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(
-                        selected = selected,
-                        onClick = { applySettings(settings.copy(displayMode = mode)) }
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = mode.title,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = mode.subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
+        Spacer(modifier = Modifier.height(2.dp))
 
-        // Font Option (Google Sans vs Device Font)
-        SectionCard(title = "Widget Font") {
-            WidgetFont.entries.forEach { font ->
-                val selected = settings.widgetFont == font
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { applySettings(settings.copy(widgetFont = font)) }
-                        .padding(vertical = 8.dp, horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(
-                        selected = selected,
-                        onClick = { applySettings(settings.copy(widgetFont = font)) }
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = font.title,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = font.subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
+        // 1. Collapsible Layout, Text & Corners
+        val layoutSummary = buildString {
+            append(settings.displayMode.title.removeSuffix(" (Default)"))
+            append(" \u2022 ")
+            append(settings.widgetFont.title.removeSuffix(" (Default)"))
+            append(" \u2022 ")
+            append("${settings.cornerRadiusDp.roundToInt()} dp")
         }
-
-        // Corner Radius
-        SectionCard(
-            title = "Corner Radius",
-            trailingContent = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "${settings.cornerRadiusDp.roundToInt()} dp",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    if (settings.cornerRadiusDp.roundToInt() != WidgetPrefs.DEFAULT_CORNER_RADIUS_DP.roundToInt()) {
-                        TextButton(
-                            onClick = {
-                                applySettings(settings.copy(cornerRadiusDp = WidgetPrefs.DEFAULT_CORNER_RADIUS_DP))
-                            }
-                        ) {
-                            Text("Reset")
-                        }
-                    }
-                }
-            }
+        CollapsibleSectionCard(
+            title = "Layout, Text & Corners",
+            summary = layoutSummary,
+            expanded = expandLayout,
+            onToggle = { expandLayout = !expandLayout }
         ) {
+            SubSectionTitle("Album Display Layout")
+            WidgetDisplayMode.entries.forEach { mode ->
+                RadioOptionRow(
+                    title = mode.title,
+                    subtitle = mode.subtitle,
+                    selected = settings.displayMode == mode,
+                    onClick = { applySettings(settings.copy(displayMode = mode)) }
+                )
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+            SubSectionTitle("Widget Font")
+            WidgetFont.entries.forEach { font ->
+                RadioOptionRow(
+                    title = font.title,
+                    subtitle = font.subtitle,
+                    selected = settings.widgetFont == font,
+                    onClick = { applySettings(settings.copy(widgetFont = font)) }
+                )
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+            SliderHeaderWithReset(
+                label = "Corner Radius",
+                valueText = "${settings.cornerRadiusDp.roundToInt()} dp",
+                showReset = settings.cornerRadiusDp.roundToInt() != WidgetPrefs.DEFAULT_CORNER_RADIUS_DP.roundToInt(),
+                onReset = {
+                    applySettings(settings.copy(cornerRadiusDp = WidgetPrefs.DEFAULT_CORNER_RADIUS_DP))
+                }
+            )
             Slider(
                 value = settings.cornerRadiusDp,
                 onValueChange = { value ->
@@ -230,38 +232,40 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                 onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
                 valueRange = WidgetPrefs.MIN_CORNER_RADIUS_DP..WidgetPrefs.MAX_CORNER_RADIUS_DP
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Sharp (0 dp)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("Pill (36 dp)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            SliderBoundsRow("Sharp (0 dp)", null, "Pill (36 dp)")
         }
 
-        // Button Size
+        // 2. Collapsible Playback Controls
         val buttonPct = (settings.buttonScale * 100f).roundToInt()
-        SectionCard(
-            title = "Button Size",
-            trailingContent = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (buttonPct == 100) "100% (Original)" else "$buttonPct%",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
+        val controlsSummary = "${settings.buttonStyle.title.removeSuffix(" (Default)")} \u2022 $buttonPct%"
+        CollapsibleSectionCard(
+            title = "Playback Controls",
+            summary = controlsSummary,
+            expanded = expandControls,
+            onToggle = { expandControls = !expandControls }
+        ) {
+            SubSectionTitle("Button Design")
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ButtonStyle.entries.forEach { style ->
+                    ButtonStyleOptionRow(
+                        style = style,
+                        selected = settings.buttonStyle == style,
+                        onSelect = { applySettings(settings.copy(buttonStyle = style)) }
                     )
-                    if (buttonPct != 100) {
-                        TextButton(
-                            onClick = {
-                                applySettings(settings.copy(buttonScale = WidgetPrefs.DEFAULT_BUTTON_SCALE))
-                            }
-                        ) {
-                            Text("Reset")
-                        }
-                    }
                 }
             }
-        ) {
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            SliderHeaderWithReset(
+                label = "Button Size",
+                valueText = if (buttonPct == 100) "100% (Original)" else "$buttonPct%",
+                showReset = buttonPct != 100,
+                onReset = {
+                    applySettings(settings.copy(buttonScale = WidgetPrefs.DEFAULT_BUTTON_SCALE))
+                }
+            )
             Slider(
                 value = settings.buttonScale,
                 onValueChange = { value ->
@@ -274,31 +278,21 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                 onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
                 valueRange = WidgetPrefs.MIN_BUTTON_SCALE..WidgetPrefs.MAX_BUTTON_SCALE
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Compact (65%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("Original (100%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("Large (115%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            SliderBoundsRow("Compact (65%)", "Original (100%)", "Large (115%)")
         }
 
-        // Button Design Options
-        SectionCard(title = "Button Design") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ButtonStyle.entries.forEach { style ->
-                    ButtonStyleOptionRow(
-                        style = style,
-                        selected = settings.buttonStyle == style,
-                        onSelect = { applySettings(settings.copy(buttonStyle = style)) }
-                    )
-                }
-            }
+        // 3. Collapsible Progress Bar & Animations
+        val progressSummary = if (!settings.showProgressBar) {
+            "Off"
+        } else {
+            "${settings.progressStyle.title} \u2022 ${settings.tickRateFps} fps"
         }
-
-        // Progress Bar + Animation Styles + Animation Speed
-        SectionCard(title = "Playback Progress") {
+        CollapsibleSectionCard(
+            title = "Progress Bar & Animations",
+            summary = progressSummary,
+            expanded = expandProgress,
+            onToggle = { expandProgress = !expandProgress }
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -333,11 +327,7 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
             AnimatedVisibility(visible = settings.showProgressBar) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-                    Text(
-                        text = "Progress Animation Style",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    SubSectionTitle("Progress Animation Style")
                     ProgressStyle.entries.forEach { pStyle ->
                         ProgressStyleOptionRow(
                             style = pStyle,
@@ -347,66 +337,206 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                     }
 
                     AnimatedVisibility(visible = settings.progressStyle.isAnimated) {
+                        val activeStyle = settings.progressStyle
+                        val activeCfg = settings.configFor(activeStyle)
+
                         Column(modifier = Modifier.padding(top = 6.dp)) {
                             HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
-                            val speedFormatted = String.format("%.2gx", settings.animationSpeed)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Animation Speed",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = if ((settings.animationSpeed * 100).roundToInt() == 100) "1x (Normal)" else speedFormatted,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.primary
+                            Text(
+                                text = "${activeStyle.title} Settings",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            val speedFormatted = String.format("%.2gx", activeCfg.speed)
+                            SliderHeaderWithReset(
+                                label = "Animation Speed",
+                                valueText = if ((activeCfg.speed * 100).roundToInt() == 100) "1x (Normal)" else speedFormatted,
+                                showReset = (activeCfg.speed * 100).roundToInt() != 100,
+                                onReset = {
+                                    applySettings(
+                                        settings.withConfigFor(
+                                            activeStyle,
+                                            activeCfg.copy(speed = WidgetPrefs.DEFAULT_ANIMATION_SPEED)
+                                        )
                                     )
-                                    if ((settings.animationSpeed * 100).roundToInt() != 100) {
-                                        TextButton(
-                                            onClick = {
-                                                applySettings(settings.copy(animationSpeed = WidgetPrefs.DEFAULT_ANIMATION_SPEED))
-                                            }
-                                        ) {
-                                            Text("Reset")
-                                        }
-                                    }
                                 }
-                            }
+                            )
                             Slider(
-                                value = settings.animationSpeed,
+                                value = activeCfg.speed,
                                 onValueChange = { value ->
                                     val snapped = (value * 20f).roundToInt() / 20f
                                     applySettings(
-                                        settings.copy(animationSpeed = snapped),
+                                        settings.withConfigFor(activeStyle, activeCfg.copy(speed = snapped)),
                                         pushToWidget = false
                                     )
                                 },
                                 onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
                                 valueRange = WidgetPrefs.MIN_ANIMATION_SPEED..WidgetPrefs.MAX_ANIMATION_SPEED
                             )
+                            SliderBoundsRow("Slow (0.25x)", "Normal (1x)", "Fast (2.5x)")
+
+                            val hasWaveShapeControls = (activeStyle == ProgressStyle.EQUALIZER_BARS ||
+                                activeStyle == ProgressStyle.WAVY ||
+                                activeStyle == ProgressStyle.DUAL_WAVE)
+
+                            if (hasWaveShapeControls) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                                val heightPct = (activeCfg.heightScale * 100f).roundToInt()
+                                SliderHeaderWithReset(
+                                    label = "Wave Height",
+                                    valueText = if (heightPct == 100) "1x (Current)" else String.format("%.2gx", activeCfg.heightScale),
+                                    showReset = heightPct != 100,
+                                    onReset = {
+                                        applySettings(
+                                            settings.withConfigFor(
+                                                activeStyle,
+                                                activeCfg.copy(heightScale = WidgetPrefs.DEFAULT_WAVE_HEIGHT_SCALE)
+                                            )
+                                        )
+                                    }
+                                )
+                                Slider(
+                                    value = activeCfg.heightScale,
+                                    onValueChange = { value ->
+                                        val snapped = (value * 20f).roundToInt() / 20f
+                                        applySettings(
+                                            settings.withConfigFor(activeStyle, activeCfg.copy(heightScale = snapped)),
+                                            pushToWidget = false
+                                        )
+                                    },
+                                    onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
+                                    valueRange = WidgetPrefs.MIN_WAVE_HEIGHT_SCALE..WidgetPrefs.MAX_WAVE_HEIGHT_SCALE
+                                )
+                                SliderBoundsRow("Low (0.6x)", "Current (1x)", "Tall (2.2x)")
+
+                                Spacer(modifier = Modifier.height(10.dp))
+                                val lengthPct = (activeCfg.lengthScale * 100f).roundToInt()
+                                SliderHeaderWithReset(
+                                    label = "Wave Length",
+                                    valueText = if (lengthPct == 100) "1x (Current)" else String.format("%.2gx", activeCfg.lengthScale),
+                                    showReset = lengthPct != 100,
+                                    onReset = {
+                                        applySettings(
+                                            settings.withConfigFor(
+                                                activeStyle,
+                                                activeCfg.copy(lengthScale = WidgetPrefs.DEFAULT_WAVE_LENGTH_SCALE)
+                                            )
+                                        )
+                                    }
+                                )
+                                Slider(
+                                    value = activeCfg.lengthScale,
+                                    onValueChange = { value ->
+                                        val snapped = (value * 20f).roundToInt() / 20f
+                                        applySettings(
+                                            settings.withConfigFor(activeStyle, activeCfg.copy(lengthScale = snapped)),
+                                            pushToWidget = false
+                                        )
+                                    },
+                                    onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
+                                    valueRange = WidgetPrefs.MIN_WAVE_LENGTH_SCALE..WidgetPrefs.MAX_WAVE_LENGTH_SCALE
+                                )
+                                SliderBoundsRow("Tight (0.35x)", "Current (1x)", "Wide (2x)")
+                            }
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        applySettings(
+                                            settings.withConfigFor(
+                                                activeStyle,
+                                                activeCfg.copy(reverseFlow = !activeCfg.reverseFlow)
+                                            )
+                                        )
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Slow (0.25x)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("Normal (1x)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("Fast (2.5x)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Reverse Pattern Flow",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "Flip the animation direction for ${activeStyle.title}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Switch(
+                                    checked = activeCfg.reverseFlow,
+                                    onCheckedChange = { checked ->
+                                        applySettings(
+                                            settings.withConfigFor(
+                                                activeStyle,
+                                                activeCfg.copy(reverseFlow = checked)
+                                            )
+                                        )
+                                    }
+                                )
                             }
                         }
                     }
                 }
             }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            SliderHeaderWithReset(
+                label = "Animation Tick Rate",
+                valueText = if (settings.tickRateFps == WidgetPrefs.DEFAULT_TICK_RATE_FPS) {
+                    "${settings.tickRateFps} fps (Default)"
+                } else {
+                    "${settings.tickRateFps} fps"
+                },
+                showReset = settings.tickRateFps != WidgetPrefs.DEFAULT_TICK_RATE_FPS,
+                onReset = {
+                    applySettings(settings.copy(tickRateFps = WidgetPrefs.DEFAULT_TICK_RATE_FPS))
+                }
+            )
+            Text(
+                text = "Controls smoothness vs battery usage while playing with screen on (applies to wave & flowing gradient)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Slider(
+                value = settings.tickRateFps.toFloat(),
+                onValueChange = { value ->
+                    applySettings(
+                        settings.copy(
+                            tickRateFps = value.roundToInt().coerceIn(
+                                WidgetPrefs.MIN_TICK_RATE_FPS,
+                                WidgetPrefs.MAX_TICK_RATE_FPS
+                            )
+                        ),
+                        pushToWidget = false
+                    )
+                },
+                onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
+                valueRange = WidgetPrefs.MIN_TICK_RATE_FPS.toFloat()..WidgetPrefs.MAX_TICK_RATE_FPS.toFloat()
+            )
+            SliderBoundsRow("Battery Saver (1 fps)", "Default (25 fps)", "Max (30 fps)")
         }
 
-        // Album-Themed Gradient Patterns
-        SectionCard(title = "Album Gradient Pattern") {
+        // 4. Collapsible Background & Blur Theme
+        val bgSummary = settings.gradientStyle.title.removeSuffix(" (Current)")
+        CollapsibleSectionCard(
+            title = "Background & Blur Theme",
+            summary = bgSummary,
+            expanded = expandBackground,
+            onToggle = { expandBackground = !expandBackground }
+        ) {
             Text(
-                text = "All patterns dynamically use colors extracted from the current album cover",
+                text = "Album gradients & blur dynamically use colors from the current cover, or blur your wallpaper behind the widget",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -420,9 +550,444 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                     )
                 }
             }
+
+            AnimatedVisibility(visible = settings.gradientStyle == GradientStyle.FLOWING) {
+                Column(modifier = Modifier.padding(top = 12.dp)) {
+                    HorizontalDivider(modifier = Modifier.padding(bottom = 12.dp))
+                    val flowPct = (settings.flowingGradientSpeed * 100f).roundToInt()
+                    SliderHeaderWithReset(
+                        label = "Gradient Flow Speed",
+                        valueText = if (flowPct == 100) "1x (Default)" else String.format("%.2gx", settings.flowingGradientSpeed),
+                        showReset = flowPct != 100,
+                        onReset = {
+                            applySettings(settings.copy(flowingGradientSpeed = WidgetPrefs.DEFAULT_FLOWING_GRADIENT_SPEED))
+                        }
+                    )
+                    Slider(
+                        value = settings.flowingGradientSpeed,
+                        onValueChange = { value ->
+                            val snapped = (value * 20f).roundToInt() / 20f
+                            applySettings(
+                                settings.copy(flowingGradientSpeed = snapped),
+                                pushToWidget = false
+                            )
+                        },
+                        onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
+                        valueRange = WidgetPrefs.MIN_FLOWING_GRADIENT_SPEED..WidgetPrefs.MAX_FLOWING_GRADIENT_SPEED
+                    )
+                    SliderBoundsRow("Slow (0.25x)", "Normal (1x)", "Fast (3x)")
+                }
+            }
+
+            AnimatedVisibility(visible = settings.gradientStyle == GradientStyle.GLASSY_WALLPAPER) {
+                WallpaperGaussianSettingsPanel(
+                    settings = settings,
+                    errorMessage = wallpaperError,
+                    onPickWallpaper = { wallpaperPickerLauncher.launch("image/*") },
+                    onClearCustomWallpaper = {
+                        wallpaperError = null
+                        WallpaperBackdropHelper.clearCustomWallpaper(context)
+                        applySettings(settings.copy(wallpaperVersion = System.currentTimeMillis()))
+                    },
+                    onOffsetChange = { x, y, push ->
+                        applySettings(
+                            settings.copy(wallpaperOffsetX = x, wallpaperOffsetY = y),
+                            pushToWidget = push
+                        )
+                    },
+                    onOffsetFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
+                    onBlurStrengthChange = { strength, push ->
+                        applySettings(
+                            settings.copy(wallpaperBlurStrength = strength),
+                            pushToWidget = push
+                        )
+                    }
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun CollapsibleSectionCard(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "chevron"
+    )
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                val chevronColor = MaterialTheme.colorScheme.onSurfaceVariant
+                Canvas(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .rotate(chevronAngle)
+                ) {
+                    val path = Path().apply {
+                        moveTo(size.width * 0.22f, size.height * 0.36f)
+                        lineTo(size.width * 0.50f, size.height * 0.66f)
+                        lineTo(size.width * 0.78f, size.height * 0.36f)
+                    }
+                    drawPath(
+                        path = path,
+                        color = chevronColor,
+                        style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+                ) {
+                    HorizontalDivider(modifier = Modifier.padding(bottom = 12.dp))
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WallpaperGaussianSettingsPanel(
+    settings: WidgetSettings,
+    errorMessage: String?,
+    onPickWallpaper: () -> Unit,
+    onClearCustomWallpaper: () -> Unit,
+    onOffsetChange: (Float, Float, Boolean) -> Unit,
+    onOffsetFinished: () -> Unit,
+    onBlurStrengthChange: (Float, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val wallpaperResult = remember(settings.wallpaperVersion) {
+        WallpaperBackdropHelper.loadWallpaperSource(context)
+    }
+    val hasCustom = remember(settings.wallpaperVersion) {
+        WallpaperBackdropHelper.hasCustomWallpaper(context)
+    }
+
+    val currentOffsetX by rememberUpdatedState(settings.wallpaperOffsetX)
+    val currentOffsetY by rememberUpdatedState(settings.wallpaperOffsetY)
+    val latestOnOffsetChange by rememberUpdatedState(onOffsetChange)
+    val latestOnOffsetFinished by rememberUpdatedState(onOffsetFinished)
+
+    Column(modifier = Modifier.padding(top = 12.dp)) {
+        HorizontalDivider(modifier = Modifier.padding(bottom = 12.dp))
+        Text(
+            text = "Wallpaper Source & Screen Alignment",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+
+        val statusText = when (wallpaperResult.accessState) {
+            WallpaperAccessState.CUSTOM_IMAGE ->
+                "Using your selected wallpaper image. Drag or tap on the phone preview, or use the sliders below to match your home screen."
+            WallpaperAccessState.SYSTEM_WALLPAPER ->
+                "Read your system wallpaper automatically. Drag or tap on the phone preview, or use the sliders below to align behind your widget."
+            WallpaperAccessState.SYSTEM_BLOCKED_OR_UNAVAILABLE ->
+                "Android 13+ blocks apps from reading the live system wallpaper automatically. Choose your wallpaper screenshot or photo below, then align the box behind your widget."
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+
+        if (errorMessage != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onPickWallpaper,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (hasCustom) "Change Wallpaper" else "Choose Wallpaper Image")
+            }
+            if (hasCustom) {
+                OutlinedButton(onClick = onClearCustomWallpaper) {
+                    Text("Reset")
+                }
+            }
+        }
+
+        val wallBitmap = wallpaperResult.bitmap
+        if (wallBitmap != null) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Tap or drag inside the frame to align with your home screen",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            val dm = context.resources.displayMetrics
+            val screenAspect = (dm.widthPixels.toFloat() / dm.heightPixels.coerceAtLeast(1).toFloat())
+                .coerceIn(0.4f, 0.7f)
+            var containerSize by remember { mutableStateOf(IntSize.Zero) }
+            val imageBmp = remember(wallBitmap) { wallBitmap.asImageBitmap() }
+
+            val boxW = (containerSize.width * 0.88f).roundToInt().coerceAtLeast(1)
+            val boxH = (containerSize.height * 0.21f).roundToInt().coerceAtLeast(1)
+            val slackX = (containerSize.width - boxW).coerceAtLeast(1)
+            val slackY = (containerSize.height - boxH).coerceAtLeast(1)
+            val posX = (slackX * settings.wallpaperOffsetX.coerceIn(0f, 1f)).roundToInt()
+            val posY = (slackY * settings.wallpaperOffsetY.coerceIn(0f, 1f)).roundToInt()
+
+            val currentSlackX by rememberUpdatedState(slackX)
+            val currentSlackY by rememberUpdatedState(slackY)
+            val currentBoxW by rememberUpdatedState(boxW)
+            val currentBoxH by rememberUpdatedState(boxH)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.56f)
+                    .aspectRatio(screenAspect)
+                    .align(Alignment.CenterHorizontally)
+                    .clip(RoundedCornerShape(14.dp))
+                    .border(1.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                    .onSizeChanged { containerSize = it }
+                    .pointerInput(Unit) {
+                        detectTapGestures { tapOffset ->
+                            val sx = currentSlackX.toFloat().coerceAtLeast(1f)
+                            val sy = currentSlackY.toFloat().coerceAtLeast(1f)
+                            val nextX = ((tapOffset.x - currentBoxW / 2f) / sx).coerceIn(0f, 1f)
+                            val nextY = ((tapOffset.y - currentBoxH / 2f) / sy).coerceIn(0f, 1f)
+                            latestOnOffsetChange(nextX, nextY, true)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragEnd = { latestOnOffsetFinished() },
+                            onDragCancel = { latestOnOffsetFinished() }
+                        ) { change, dragAmount ->
+                            change.consume()
+                            val sx = currentSlackX.toFloat().coerceAtLeast(1f)
+                            val sy = currentSlackY.toFloat().coerceAtLeast(1f)
+                            val nextX = (currentOffsetX + dragAmount.x / sx).coerceIn(0f, 1f)
+                            val nextY = (currentOffsetY + dragAmount.y / sy).coerceIn(0f, 1f)
+                            latestOnOffsetChange(nextX, nextY, false)
+                        }
+                    }
+            ) {
+                Image(
+                    bitmap = imageBmp,
+                    contentDescription = "Wallpaper screen alignment map",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(posX, posY) }
+                        .width((boxW / dm.density).dp)
+                        .height((boxH / dm.density).dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.22f))
+                        .border(2.dp, Color.White, RoundedCornerShape(10.dp))
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            SliderHeaderWithReset(
+                label = "Vertical Position",
+                valueText = "${(settings.wallpaperOffsetY * 100f).roundToInt()}%",
+                showReset = kotlin.math.abs(settings.wallpaperOffsetY - WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_Y) > 0.02f,
+                onReset = {
+                    onOffsetChange(settings.wallpaperOffsetX, WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_Y, true)
+                }
+            )
+            Slider(
+                value = settings.wallpaperOffsetY,
+                onValueChange = { onOffsetChange(settings.wallpaperOffsetX, it, false) },
+                onValueChangeFinished = onOffsetFinished,
+                valueRange = 0f..1f
+            )
+            SliderBoundsRow("Top", "Middle", "Bottom")
+
+            Spacer(modifier = Modifier.height(8.dp))
+            SliderHeaderWithReset(
+                label = "Horizontal Position",
+                valueText = "${(settings.wallpaperOffsetX * 100f).roundToInt()}%",
+                showReset = kotlin.math.abs(settings.wallpaperOffsetX - WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_X) > 0.02f,
+                onReset = {
+                    onOffsetChange(WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_X, settings.wallpaperOffsetY, true)
+                }
+            )
+            Slider(
+                value = settings.wallpaperOffsetX,
+                onValueChange = { onOffsetChange(it, settings.wallpaperOffsetY, false) },
+                onValueChangeFinished = onOffsetFinished,
+                valueRange = 0f..1f
+            )
+            SliderBoundsRow("Left", "Center", "Right")
+
+            Spacer(modifier = Modifier.height(8.dp))
+            val blurPct = (settings.wallpaperBlurStrength * 100f).roundToInt()
+            SliderHeaderWithReset(
+                label = "Gaussian Blur Strength",
+                valueText = if (blurPct == 100) "1x (Default)" else String.format("%.2gx", settings.wallpaperBlurStrength),
+                showReset = blurPct != 100,
+                onReset = { onBlurStrengthChange(WidgetPrefs.DEFAULT_WALLPAPER_BLUR, true) }
+            )
+            Slider(
+                value = settings.wallpaperBlurStrength,
+                onValueChange = {
+                    val snapped = (it * 20f).roundToInt() / 20f
+                    onBlurStrengthChange(snapped, false)
+                },
+                onValueChangeFinished = onOffsetFinished,
+                valueRange = WidgetPrefs.MIN_WALLPAPER_BLUR..WidgetPrefs.MAX_WALLPAPER_BLUR
+            )
+            SliderBoundsRow("Soft (0.4x)", "Default (1x)", "Heavy (1.8x)")
+        }
+    }
+}
+
+@Composable
+private fun SubSectionTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(bottom = 4.dp)
+    )
+}
+
+@Composable
+private fun RadioOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = onClick)
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun SliderHeaderWithReset(
+    label: String,
+    valueText: String,
+    showReset: Boolean,
+    onReset: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (showReset) {
+                TextButton(onClick = onReset) {
+                    Text("Reset")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SliderBoundsRow(left: String, center: String?, right: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(left, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (center != null) {
+            Text(center, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(right, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -467,38 +1032,6 @@ private fun PermissionStatusCard(
             Button(onClick = onOpenSettings) {
                 Text(if (hasAccess) "Settings" else "Grant")
             }
-        }
-    }
-}
-
-@Composable
-private fun SectionCard(
-    title: String,
-    trailingContent: (@Composable () -> Unit)? = null,
-    content: @Composable () -> Unit
-) {
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (trailingContent != null) {
-                    trailingContent()
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            content()
         }
     }
 }
@@ -621,11 +1154,17 @@ private fun GradientOptionRow(
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        val glassModifier = if (style.isGlassy) {
+            Modifier.border(1.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+        } else {
+            Modifier
+        }
         Box(
             modifier = Modifier
                 .size(40.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(gradientBrushForStyle(style, c1, c2, c3))
+                .then(glassModifier)
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -665,15 +1204,59 @@ private fun GradientOptionRow(
 
 @Composable
 private fun WidgetLivePreview(settings: WidgetSettings) {
+    val context = LocalContext.current
     val radius = settings.cornerRadiusDp.dp
     val c1 = Color(settings.gradientStyle.previewColor1)
     val c2 = Color(settings.gradientStyle.previewColor2)
     val c3 = Color(settings.gradientStyle.previewColor3)
-    val accentColor = Color(0xFFFFDE38)
 
-    val durationMs = (1400f / settings.animationSpeed).roundToInt().coerceIn(350, 5600)
+    val wallpaperPreviewData: Pair<ImageBitmap, Boolean>? = remember(
+        settings.gradientStyle,
+        settings.wallpaperOffsetX,
+        settings.wallpaperOffsetY,
+        settings.wallpaperBlurStrength,
+        settings.wallpaperVersion
+    ) {
+        if (settings.gradientStyle != GradientStyle.GLASSY_WALLPAPER) {
+            null
+        } else {
+            val wall = WallpaperBackdropHelper.loadWallpaperSource(context).bitmap
+            if (wall != null) {
+                val dm = context.resources.displayMetrics
+                val crop = WallpaperBackdropHelper.cropWallpaperSlice(
+                    wallpaper = wall,
+                    screenW = dm.widthPixels,
+                    screenH = dm.heightPixels,
+                    widgetWidthPx = dm.widthPixels * 0.90f,
+                    widgetHeightPx = 166f * dm.density,
+                    offsetX = settings.wallpaperOffsetX,
+                    offsetY = settings.wallpaperOffsetY,
+                    targetOutW = 128,
+                    targetOutH = 64
+                )
+                val isDark = WallpaperBackdropHelper.isBitmapDark(crop)
+                val r = (12f * settings.wallpaperBlurStrength).roundToInt().coerceIn(4, 24)
+                val s = (6.0f * settings.wallpaperBlurStrength).coerceIn(2.0f, 12.0f)
+                val blurred = WidgetRenderer.gaussianBlur(crop, radius = r, sigma = s)
+                blurred.asImageBitmap() to isDark
+            } else {
+                null
+            }
+        }
+    }
+
+    val isDarkPreview = wallpaperPreviewData?.second ?: true
+    val titleColor = if (isDarkPreview) Color.White else Color(0xFF141414)
+    val subColor = if (isDarkPreview) Color(0xFFDDDDDD) else Color(0xFF3E3E3E)
+    val accentColor = when {
+        wallpaperPreviewData != null -> titleColor
+        else -> Color(0xFFFFDE38)
+    }
+
+    val activeAnim = settings.configFor(settings.progressStyle)
+    val durationMs = (1400f / activeAnim.speed).roundToInt().coerceIn(350, 5600)
     val wavePhase = if (settings.showProgressBar && settings.progressStyle.isAnimated) {
-        key(settings.animationSpeed) {
+        key(settings.progressStyle, activeAnim.speed) {
             val transition = rememberInfiniteTransition(label = "wave")
             val phase by transition.animateFloat(
                 initialValue = 0f,
@@ -690,13 +1273,72 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
         0f
     }
 
+    val bgPhase = if (settings.gradientStyle.isAnimated) {
+        val bgDurationMs = (5500f / settings.flowingGradientSpeed).roundToInt().coerceIn(700, 22000)
+        key(settings.flowingGradientSpeed) {
+            val bgTransition = rememberInfiniteTransition(label = "bgFlow")
+            val p by bgTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = (2f * PI).toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = bgDurationMs, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "bgPhase"
+            )
+            p
+        }
+    } else {
+        0f
+    }
+
+    val previewBorderModifier = if (settings.gradientStyle.isGlassy) {
+        Modifier.border(
+            width = 1.2.dp,
+            brush = Brush.linearGradient(
+                listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.14f))
+            ),
+            shape = RoundedCornerShape(radius)
+        )
+    } else {
+        Modifier
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(166.dp)
             .clip(RoundedCornerShape(radius))
-            .background(gradientBrushForStyle(settings.gradientStyle, c1, c2, c3))
+            .background(gradientBrushForStyle(settings.gradientStyle, c1, c2, c3, bgPhase))
+            .then(previewBorderModifier)
     ) {
+        if (wallpaperPreviewData != null) {
+            Image(
+                bitmap = wallpaperPreviewData.first,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        if (isDarkPreview) Color(0xFF0C1016).copy(alpha = 0.25f)
+                        else Color.White.copy(alpha = 0.33f)
+                    )
+            )
+        }
+        if (settings.gradientStyle.isGlassy) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.linearGradient(
+                            listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.02f))
+                        )
+                    )
+            )
+        }
         if (settings.displayMode == WidgetDisplayMode.LEFT_THIRD) {
             Row(modifier = Modifier.fillMaxSize()) {
                 SampleAlbumArt(
@@ -722,6 +1364,8 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
                     PreviewInfoAndControls(
                         settings = settings,
                         wavePhase = wavePhase,
+                        titleColor = titleColor,
+                        subTextColor = subColor,
                         accentColor = accentColor
                     )
                 }
@@ -741,12 +1385,16 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
                 )
                 Spacer(modifier = Modifier.width(16.dp))
                 Column(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
                     verticalArrangement = Arrangement.Center
                 ) {
                     PreviewInfoAndControls(
                         settings = settings,
                         wavePhase = wavePhase,
+                        titleColor = titleColor,
+                        subTextColor = subColor,
                         accentColor = accentColor
                     )
                 }
@@ -759,6 +1407,8 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
 private fun PreviewInfoAndControls(
     settings: WidgetSettings,
     wavePhase: Float,
+    titleColor: Color,
+    subTextColor: Color,
     accentColor: Color
 ) {
     val activeFont = if (settings.widgetFont == WidgetFont.GOOGLE_SANS) {
@@ -769,7 +1419,7 @@ private fun PreviewInfoAndControls(
 
     Text(
         text = "One Thing Right",
-        color = Color.White,
+        color = titleColor,
         fontFamily = activeFont,
         fontSize = 18.sp,
         fontWeight = FontWeight.Medium,
@@ -778,7 +1428,7 @@ private fun PreviewInfoAndControls(
     )
     Text(
         text = "Marshmello, Kane Brown",
-        color = Color(0xFFDDDDDD),
+        color = subTextColor,
         fontFamily = activeFont,
         fontSize = 14.sp,
         fontWeight = FontWeight.Normal,
@@ -787,10 +1437,15 @@ private fun PreviewInfoAndControls(
     )
 
     if (settings.showProgressBar) {
-        Spacer(modifier = Modifier.height(8.dp))
+        val animCfg = settings.configFor(settings.progressStyle)
+        Spacer(modifier = Modifier.height(12.dp))
         PreviewProgressCanvas(
             progressStyle = settings.progressStyle,
             wavePhase = wavePhase,
+            waveHeightScale = animCfg.heightScale,
+            waveLengthScale = animCfg.lengthScale,
+            reverseFlow = animCfg.reverseFlow,
+            trackColor = titleColor.copy(alpha = 0.28f),
             accentColor = accentColor
         )
         Spacer(modifier = Modifier.height(3.dp))
@@ -798,14 +1453,18 @@ private fun PreviewInfoAndControls(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("1:41", color = Color(0xFFDDDDDD), fontFamily = activeFont, fontSize = 10.sp)
-            Text("3:01", color = Color(0xFFDDDDDD), fontFamily = activeFont, fontSize = 10.sp)
+            Text("1:41", color = subTextColor, fontFamily = activeFont, fontSize = 10.sp)
+            Text("3:01", color = subTextColor, fontFamily = activeFont, fontSize = 10.sp)
         }
+        Spacer(modifier = Modifier.height(4.dp))
+    } else {
+        Spacer(modifier = Modifier.height(26.dp))
     }
 
-    Spacer(modifier = Modifier.height(8.dp))
-    val sideDp = (38f * settings.buttonScale).coerceIn(24f, 46f).dp
-    val centerDp = (50f * settings.buttonScale).coerceIn(32f, 60f).dp
+    val maxSideBtn = if (settings.showProgressBar) 46f else 42f
+    val maxCenterBtn = if (settings.showProgressBar) 60f else 54f
+    val sideDp = (38f * settings.buttonScale).coerceIn(24f, maxSideBtn).dp
+    val centerDp = (50f * settings.buttonScale).coerceIn(32f, maxCenterBtn).dp
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Center,
@@ -850,14 +1509,23 @@ private fun PreviewInfoAndControls(
 private fun PreviewProgressCanvas(
     progressStyle: ProgressStyle,
     wavePhase: Float,
+    waveHeightScale: Float,
+    waveLengthScale: Float,
+    reverseFlow: Boolean,
+    trackColor: Color,
     accentColor: Color
 ) {
     val fraction = 0.55f
-    val trackColor = Color.White.copy(alpha = 0.28f)
+    val signedPhase = if (reverseFlow) -wavePhase else wavePhase
+    val scalesHeight = (progressStyle == ProgressStyle.EQUALIZER_BARS ||
+        progressStyle == ProgressStyle.WAVY ||
+        progressStyle == ProgressStyle.DUAL_WAVE)
+    val barHeightDp = if (scalesHeight) (14f * waveHeightScale).coerceIn(8f, 30f).dp else 14.dp
+
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
-            .height(14.dp)
+            .height(barHeightDp)
     ) {
         val centerY = size.height / 2f
         when (progressStyle) {
@@ -873,8 +1541,8 @@ private fun PreviewProgressCanvas(
                     strokeWidth = strokeW * 0.9f,
                     cap = StrokeCap.Round
                 )
-                val amplitude = 3.1.dp.toPx()
-                val wavelength = 17.dp.toPx()
+                val amplitude = (3.1.dp.toPx() * waveHeightScale).coerceAtMost(size.height * 0.42f)
+                val wavelength = (17.dp.toPx() * waveLengthScale).coerceAtLeast(6.dp.toPx())
                 val taperWidth = 4.5.dp.toPx()
 
                 if (progressStyle == ProgressStyle.DUAL_WAVE) {
@@ -883,7 +1551,7 @@ private fun PreviewProgressCanvas(
                     var first2 = true
                     while (x2 <= progressX) {
                         val taper = ((progressX - x2) / taperWidth).coerceIn(0f, 1f)
-                        val angle = ((x2 - pad) / wavelength) * (2.0 * PI) - wavePhase + PI * 0.65
+                        val angle = ((x2 - pad) / wavelength) * (2.0 * PI) - signedPhase + PI * 0.65
                         val y = centerY + (amplitude * 0.78f * taper * sin(angle)).toFloat()
                         if (first2) {
                             path2.moveTo(x2, y)
@@ -901,13 +1569,12 @@ private fun PreviewProgressCanvas(
                     )
                 }
 
-                // +wavePhase scrolls crests smoothly right-to-left
                 val path = Path()
                 var x = pad
                 var first = true
                 while (x <= progressX) {
                     val taper = ((progressX - x) / taperWidth).coerceIn(0f, 1f)
-                    val angle = ((x - pad) / wavelength) * (2.0 * PI) + wavePhase
+                    val angle = ((x - pad) / wavelength) * (2.0 * PI) + signedPhase
                     val y = centerY + (amplitude * taper * sin(angle)).toFloat()
                     if (first) {
                         path.moveTo(x, y)
@@ -925,7 +1592,7 @@ private fun PreviewProgressCanvas(
                 )
 
                 val thumbW = 2.6.dp.toPx()
-                val thumbH = 9.2.dp.toPx()
+                val thumbH = 9.2.dp.toPx().coerceAtMost(size.height * 0.92f)
                 drawRoundRect(
                     color = accentColor,
                     topLeft = Offset(progressX - thumbW / 2f, centerY - thumbH / 2f),
@@ -938,37 +1605,36 @@ private fun PreviewProgressCanvas(
                 val slotW = size.width / barCount
                 val barW = slotW * 0.50f
                 val maxH = size.height * 0.90f
-                val minH = 2.4.dp.toPx()
-                val unplayedH = 3.0.dp.toPx()
+                val minH = barW
+                val freqScale = 1.0 / waveLengthScale.coerceIn(WidgetPrefs.MIN_WAVE_LENGTH_SCALE, WidgetPrefs.MAX_WAVE_LENGTH_SCALE)
                 val exactHead = fraction * (barCount - 1)
                 val activeIdx = floor(exactHead).toInt()
                 val headFrac = exactHead - activeIdx
 
                 for (i in 0 until barCount) {
                     val cx = (i + 0.5f) * slotW
-                    val p1 = sin(wavePhase - i * 0.34)
-                    val p2 = sin(2.0 * wavePhase + i * 0.21)
-                    val p3 = cos(wavePhase + i * 0.52)
-                    val smoothEnv = ((0.45 * p1 + 0.35 * p2 + 0.20 * p3 + 1.0) * 0.5)
+                    val p1 = sin(signedPhase + i * 0.34 * freqScale)
+                    val p2 = sin(2.0 * signedPhase + i * 0.21 * freqScale)
+                    val p3 = cos(signedPhase + i * 0.52 * freqScale)
+                    val smoothEnv = ((0.48 * p1 + 0.32 * p2 + 0.20 * p3 + 1.0) * 0.5)
                         .toFloat().coerceIn(0.08f, 1f)
 
-                    val barH: Float
-                    val barColor: Color
                     if (i <= activeIdx) {
                         val edgeTaper = if (i == activeIdx) (0.65f + 0.35f * headFrac) else 1f
-                        barH = minH + (maxH - minH) * smoothEnv * edgeTaper
-                        barColor = accentColor
+                        val barH = minH + (maxH - minH) * smoothEnv * edgeTaper
+                        drawRoundRect(
+                            color = accentColor,
+                            topLeft = Offset(cx - barW / 2f, centerY - barH / 2f),
+                            size = Size(barW, barH),
+                            cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                        )
                     } else {
-                        val quiet = 0.72f + 0.28f * sin(i * 0.75).toFloat()
-                        barH = unplayedH * quiet
-                        barColor = trackColor
+                        drawCircle(
+                            color = trackColor,
+                            radius = barW / 2f,
+                            center = Offset(cx, centerY)
+                        )
                     }
-                    drawRoundRect(
-                        color = barColor,
-                        topLeft = Offset(cx - barW / 2f, centerY - barH / 2f),
-                        size = Size(barW, barH),
-                        cornerRadius = CornerRadius(barW / 2f, barW / 2f)
-                    )
                 }
             }
             ProgressStyle.SHIMMER -> {
@@ -981,7 +1647,8 @@ private fun PreviewProgressCanvas(
                     cornerRadius = CornerRadius(barH / 2f, barH / 2f)
                 )
                 val fillW = size.width * fraction
-                val sweep = (wavePhase / (2f * PI.toFloat())).coerceIn(0f, 1f)
+                val baseSweep = (wavePhase / (2f * PI.toFloat())).coerceIn(0f, 1f)
+                val sweep = if (reverseFlow) 1f - baseSweep else baseSweep
                 val cx = (fillW + 24f) * sweep - 12f
                 drawRoundRect(
                     brush = Brush.horizontalGradient(
@@ -1160,7 +1827,8 @@ private fun gradientBrushForStyle(
     style: GradientStyle,
     c1: Color,
     c2: Color,
-    c3: Color = c2
+    c3: Color = c2,
+    bgPhase: Float = 0f
 ): Brush {
     return when (style) {
         GradientStyle.HORIZONTAL -> Brush.horizontalGradient(listOf(c1, c2))
@@ -1177,6 +1845,22 @@ private fun gradientBrushForStyle(
         )
         GradientStyle.THREE_STOP_AURORA -> Brush.linearGradient(listOf(c1, c2, c3))
         GradientStyle.CENTER_VIGNETTE -> Brush.radialGradient(listOf(c1, c2))
+        GradientStyle.FLOWING -> {
+            val dx = 320f * cos(bgPhase)
+            val dy = 200f * sin(bgPhase)
+            Brush.linearGradient(
+                colors = listOf(c3, c1, c2),
+                start = Offset(300f - dx, 180f - dy),
+                end = Offset(300f + dx, 180f + dy)
+            )
+        }
+        GradientStyle.GLASSY_BLUR,
+        GradientStyle.GLASSY_GAUSSIAN,
+        GradientStyle.GLASSY_WALLPAPER -> Brush.radialGradient(
+            colors = listOf(c3.copy(alpha = 0.85f), c1.copy(alpha = 0.90f), c2),
+            center = Offset(220f, 160f),
+            radius = 600f
+        )
         GradientStyle.DIAGONAL_CLASSIC -> Brush.linearGradient(listOf(c1, c2))
     }
 }

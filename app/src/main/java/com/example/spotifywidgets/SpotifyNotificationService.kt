@@ -35,8 +35,8 @@ class SpotifyNotificationService : NotificationListenerService() {
             private set
 
         private const val STRAIGHT_TICK_MS = 1000L
-        private const val ANIMATED_TICK_MS = 40L // 25 fps max practical IPC rate
-        private const val PHASE_STEP_RAD = 0.18f
+        private const val BASE_RAD_PER_SEC = 4.5f
+        private const val BG_FLOW_RAD_PER_SEC = 1.15f
     }
 
     private var mediaController: MediaController? = null
@@ -48,7 +48,10 @@ class SpotifyNotificationService : NotificationListenerService() {
     private var lastDurationMs: Long = 0L
     private var lastRenderedSecond: Long = -1L
     private var lastFullUpdateElapsed: Long = 0L
+    private var lastTickElapsed: Long = 0L
+    private var lastBgTickElapsed: Long = 0L
     private var wavePhase: Float = 0f
+    private var bgPhase: Float = 0f
     private var lastColors: WidgetColors = WidgetColors(
         color1 = Color.parseColor("#990011"),
         color2 = Color.parseColor("#0A0000"),
@@ -64,31 +67,39 @@ class SpotifyNotificationService : NotificationListenerService() {
     private var isTickerActive = false
     private var isScreenInteractive = true
 
+    private fun computeTickIntervalMs(settings: WidgetSettings): Long {
+        val isAnimated = (settings.showProgressBar && settings.progressStyle.isAnimated) ||
+            settings.gradientStyle.isAnimated
+        return if (isAnimated) {
+            (1000L / settings.tickRateFps.coerceIn(WidgetPrefs.MIN_TICK_RATE_FPS, WidgetPrefs.MAX_TICK_RATE_FPS))
+                .coerceAtLeast(33L)
+        } else {
+            STRAIGHT_TICK_MS
+        }
+    }
+
     private val progressRunnable = object : Runnable {
         override fun run() {
             if (!isTickerActive || !isScreenInteractive) return
             val settings = WidgetPrefs.load(this@SpotifyNotificationService)
             val playbackState = mediaController?.playbackState
             val isPlaying = playbackState?.state == PlaybackState.STATE_PLAYING
-            if (!settings.showProgressBar || !isPlaying) {
+            val needsTick = settings.showProgressBar || settings.gradientStyle.isAnimated
+            if (!needsTick || !isPlaying) {
                 isTickerActive = false
                 return
             }
 
-            // Yield briefly right after a full widget update so button presses stay snappy
+            val tickInterval = computeTickIntervalMs(settings)
             val nowElapsed = SystemClock.elapsedRealtime()
-            if (nowElapsed - lastFullUpdateElapsed >= ANIMATED_TICK_MS) {
-                if (settings.progressStyle.isAnimated) {
-                    wavePhase = (wavePhase + PHASE_STEP_RAD * settings.animationSpeed) % (2f * PI.toFloat())
-                }
+            val dtSec = if (lastTickElapsed > 0L) {
+                ((nowElapsed - lastTickElapsed) / 1000f).coerceIn(0.01f, 0.5f)
+            } else {
+                tickInterval / 1000f
+            }
+            lastTickElapsed = nowElapsed
 
-                val positionMs = computeCurrentPositionMs(playbackState, lastDurationMs)
-                val currentSecond = positionMs / 1000L
-                val updateTimestamps = currentSecond != lastRenderedSecond
-                if (updateTimestamps) {
-                    lastRenderedSecond = currentSecond
-                }
-
+            if (nowElapsed - lastFullUpdateElapsed >= tickInterval) {
                 val appWidgetManager = AppWidgetManager.getInstance(this@SpotifyNotificationService)
                 val componentName = ComponentName(this@SpotifyNotificationService, SpotifyWidgetProvider::class.java)
                 val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
@@ -97,22 +108,52 @@ class SpotifyNotificationService : NotificationListenerService() {
                     return
                 }
 
+                var positionMs = 0L
+                var updateTimestamps = false
+                if (settings.showProgressBar) {
+                    if (settings.progressStyle.isAnimated) {
+                        val speed = settings.configFor(settings.progressStyle).speed
+                        wavePhase = (wavePhase + BASE_RAD_PER_SEC * dtSec * speed) % (2f * PI.toFloat())
+                    }
+                    positionMs = computeCurrentPositionMs(playbackState, lastDurationMs)
+                    val currentSecond = positionMs / 1000L
+                    updateTimestamps = currentSecond != lastRenderedSecond
+                    if (updateTimestamps) {
+                        lastRenderedSecond = currentSecond
+                    }
+                }
+
+                val updateBackground = settings.gradientStyle.isAnimated
+                if (updateBackground) {
+                    val bgDtSec = if (lastBgTickElapsed > 0L) {
+                        ((nowElapsed - lastBgTickElapsed) / 1000f).coerceIn(0.01f, 0.5f)
+                    } else {
+                        tickInterval / 1000f
+                    }
+                    lastBgTickElapsed = nowElapsed
+                    bgPhase = (bgPhase + BG_FLOW_RAD_PER_SEC * settings.flowingGradientSpeed * bgDtSec) %
+                        (2f * PI.toFloat())
+                }
+
                 for (appWidgetId in appWidgetIds) {
-                    WidgetRenderer.updateProgressOnly(
+                    WidgetRenderer.updateTickOnly(
                         context = this@SpotifyNotificationService,
                         appWidgetManager = appWidgetManager,
                         appWidgetId = appWidgetId,
                         positionMs = positionMs,
                         durationMs = lastDurationMs,
                         wavePhase = wavePhase,
+                        bgPhase = bgPhase,
                         colors = lastColors,
+                        albumArt = lastAlbumArt,
                         settings = settings,
+                        updateProgress = settings.showProgressBar,
+                        updateBackground = updateBackground,
                         updateTimestamps = updateTimestamps
                     )
                 }
             }
 
-            val tickInterval = if (settings.progressStyle.isAnimated) ANIMATED_TICK_MS else STRAIGHT_TICK_MS
             progressHandler.postDelayed(this, tickInterval)
         }
     }
@@ -361,8 +402,10 @@ class SpotifyNotificationService : NotificationListenerService() {
     }
 
     private fun syncProgressTicker(isPlaying: Boolean, settings: WidgetSettings, hasWidgets: Boolean) {
-        if (settings.showProgressBar && isPlaying && isScreenInteractive && hasWidgets) {
-            val tickInterval = if (settings.progressStyle.isAnimated) ANIMATED_TICK_MS else STRAIGHT_TICK_MS
+        val needsTick = settings.showProgressBar || settings.gradientStyle.isAnimated
+        if (needsTick && isPlaying && isScreenInteractive && hasWidgets) {
+            val tickInterval = computeTickIntervalMs(settings)
+            lastTickElapsed = SystemClock.elapsedRealtime()
             progressHandler.removeCallbacks(progressRunnable)
             isTickerActive = true
             progressHandler.postDelayed(progressRunnable, tickInterval)
@@ -413,6 +456,7 @@ class SpotifyNotificationService : NotificationListenerService() {
                 positionMs = positionMs,
                 durationMs = lastDurationMs,
                 wavePhase = wavePhase,
+                bgPhase = bgPhase,
                 settings = settings
             )
         }
