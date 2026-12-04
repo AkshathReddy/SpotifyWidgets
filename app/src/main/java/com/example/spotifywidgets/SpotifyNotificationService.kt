@@ -8,17 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
-import android.graphics.Rect
-import android.graphics.RectF
-import android.graphics.Shader
-import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -26,28 +17,105 @@ import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.view.KeyEvent
-import android.widget.RemoteViews
-import androidx.palette.graphics.Palette
-import androidx.core.graphics.ColorUtils
-import kotlin.math.min
-import kotlin.math.roundToInt
+import kotlin.math.PI
+import kotlin.math.max
 
 class SpotifyNotificationService : NotificationListenerService() {
 
+    companion object {
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
+
+        private const val STRAIGHT_TICK_MS = 1000L
+        private const val ANIMATED_TICK_MS = 40L // 25 fps max practical IPC rate
+        private const val PHASE_STEP_RAD = 0.18f
+    }
+
     private var mediaController: MediaController? = null
-    
+
     private var lastTitle: String = "Not Playing"
     private var lastArtist: String = "Open Spotify"
     private var lastAlbumArt: Bitmap? = null
     private var lastMediaId: String? = null
-    
-    private var lastColor1: Int = Color.parseColor("#111111")
-    private var lastColor2: Int = Color.parseColor("#000000")
-    private var lastTextColor: Int = Color.WHITE
-    private var lastButtonColor: Int = Color.WHITE
+    private var lastDurationMs: Long = 0L
+    private var lastRenderedSecond: Long = -1L
+    private var lastFullUpdateElapsed: Long = 0L
+    private var wavePhase: Float = 0f
+    private var lastColors: WidgetColors = WidgetColors(
+        color1 = Color.parseColor("#990011"),
+        color2 = Color.parseColor("#0A0000"),
+        color3 = Color.parseColor("#2A0005"),
+        textColor = Color.WHITE,
+        subTextColor = Color.parseColor("#DDDDDD"),
+        buttonColor = Color.WHITE,
+        progressFillColor = Color.WHITE,
+        progressTrackColor = Color.argb(65, 255, 255, 255)
+    )
+
+    private val progressHandler = Handler(Looper.getMainLooper())
+    private var isTickerActive = false
+    private var isScreenInteractive = true
+
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            if (!isTickerActive || !isScreenInteractive) return
+            val settings = WidgetPrefs.load(this@SpotifyNotificationService)
+            val playbackState = mediaController?.playbackState
+            val isPlaying = playbackState?.state == PlaybackState.STATE_PLAYING
+            if (!settings.showProgressBar || !isPlaying) {
+                isTickerActive = false
+                return
+            }
+
+            // Yield briefly right after a full widget update so button presses stay snappy
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (nowElapsed - lastFullUpdateElapsed >= ANIMATED_TICK_MS) {
+                if (settings.progressStyle.isAnimated) {
+                    wavePhase = (wavePhase + PHASE_STEP_RAD * settings.animationSpeed) % (2f * PI.toFloat())
+                }
+
+                val positionMs = computeCurrentPositionMs(playbackState, lastDurationMs)
+                val currentSecond = positionMs / 1000L
+                val updateTimestamps = currentSecond != lastRenderedSecond
+                if (updateTimestamps) {
+                    lastRenderedSecond = currentSecond
+                }
+
+                val appWidgetManager = AppWidgetManager.getInstance(this@SpotifyNotificationService)
+                val componentName = ComponentName(this@SpotifyNotificationService, SpotifyWidgetProvider::class.java)
+                val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
+                if (appWidgetIds.isEmpty()) {
+                    isTickerActive = false
+                    return
+                }
+
+                for (appWidgetId in appWidgetIds) {
+                    WidgetRenderer.updateProgressOnly(
+                        context = this@SpotifyNotificationService,
+                        appWidgetManager = appWidgetManager,
+                        appWidgetId = appWidgetId,
+                        positionMs = positionMs,
+                        durationMs = lastDurationMs,
+                        wavePhase = wavePhase,
+                        colors = lastColors,
+                        settings = settings,
+                        updateTimestamps = updateTimestamps
+                    )
+                }
+            }
+
+            val tickInterval = if (settings.progressStyle.isAnimated) ANIMATED_TICK_MS else STRAIGHT_TICK_MS
+            progressHandler.postDelayed(this, tickInterval)
+        }
+    }
 
     private val widgetActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -83,19 +151,39 @@ class SpotifyNotificationService : NotificationListenerService() {
                         audioManager?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PREVIOUS))
                     }
                 }
+                WidgetPrefs.ACTION_SETTINGS_UPDATED,
+                WidgetPrefs.ACTION_REFRESH_WIDGET -> {
+                    updateWidgetFromSession()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = true
+                    updateWidgetFromSession()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    stopProgressTicker()
+                }
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        isServiceRunning = true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive = pm?.isInteractive ?: true
+
         val filter = IntentFilter().apply {
             addAction("com.example.spotifywidgets.DIRECT_PLAY_PAUSE")
             addAction("com.example.spotifywidgets.DIRECT_NEXT")
             addAction("com.example.spotifywidgets.DIRECT_PREVIOUS")
+            addAction(WidgetPrefs.ACTION_SETTINGS_UPDATED)
+            addAction(WidgetPrefs.ACTION_REFRESH_WIDGET)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(widgetActionReceiver, filter, 2) // 2 is Context.RECEIVER_EXPORTED
+            registerReceiver(widgetActionReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
             registerReceiver(widgetActionReceiver, filter)
         }
@@ -104,12 +192,19 @@ class SpotifyNotificationService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        isServiceRunning = true
         findActiveMediaSession()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(widgetActionReceiver)
+        isServiceRunning = false
+        stopProgressTicker()
+        mediaController?.unregisterCallback(callback)
+        try {
+            unregisterReceiver(widgetActionReceiver)
+        } catch (_: Exception) {
+        }
     }
 
     private val callback = object : MediaController.Callback() {
@@ -129,7 +224,7 @@ class SpotifyNotificationService : NotificationListenerService() {
                 @Suppress("DEPRECATION")
                 sbn.notification.extras.getParcelable<MediaSession.Token>(Notification.EXTRA_MEDIA_SESSION)
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
@@ -141,8 +236,8 @@ class SpotifyNotificationService : NotificationListenerService() {
                 val drawable = largeIcon.loadDrawable(this)
                 if (drawable != null) {
                     val bitmap = Bitmap.createBitmap(
-                        kotlin.math.max(1, drawable.intrinsicWidth), 
-                        kotlin.math.max(1, drawable.intrinsicHeight), 
+                        max(1, drawable.intrinsicWidth),
+                        max(1, drawable.intrinsicHeight),
                         Bitmap.Config.ARGB_8888
                     )
                     val canvas = Canvas(bitmap)
@@ -170,8 +265,7 @@ class SpotifyNotificationService : NotificationListenerService() {
                         }
                     }
                 }
-                
-                // Fallback: check any active media notification
+
                 for (sbn in notifications) {
                     val token = getMediaToken(sbn)
                     if (token != null) {
@@ -189,9 +283,10 @@ class SpotifyNotificationService : NotificationListenerService() {
             val mm = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
             val component = ComponentName(this, SpotifyNotificationService::class.java)
             val controllers = mm?.getActiveSessions(component)
-            if (controllers != null && controllers.isNotEmpty()) {
-                val spotifyController = controllers.firstOrNull { it.packageName == "com.spotify.music" || it.packageName == "com.spotify.lite" }
-                    ?: controllers.firstOrNull()
+            if (!controllers.isNullOrEmpty()) {
+                val spotifyController = controllers.firstOrNull {
+                    it.packageName == "com.spotify.music" || it.packageName == "com.spotify.lite"
+                } ?: controllers.firstOrNull()
                 if (spotifyController != null) {
                     attachController(spotifyController)
                 }
@@ -237,7 +332,6 @@ class SpotifyNotificationService : NotificationListenerService() {
                 attachToken(token)
             }
         } else if (mediaController?.sessionToken == getMediaToken(sbn)) {
-            // Update art even if it's just a state change on the same controller
             extractArtFromNotification(sbn)
             updateWidgetFromSession()
         }
@@ -247,202 +341,82 @@ class SpotifyNotificationService : NotificationListenerService() {
         if (sbn.packageName == "com.spotify.music") {
             mediaController?.unregisterCallback(callback)
             mediaController = null
-            // Update widget immediately so the play/pause button flips to "Play",
-            // while retaining the cached album art and text!
             updateWidgetFromSession()
         }
     }
 
-    private fun getRoundedCornerBitmap(bitmap: Bitmap, pixels: Float): Bitmap {
-        val output = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint()
-        val rect = Rect(0, 0, bitmap.width, bitmap.height)
-        val rectF = RectF(rect)
-
-        paint.isAntiAlias = true
-        canvas.drawARGB(0, 0, 0, 0)
-        paint.color = Color.BLACK
-        canvas.drawRoundRect(rectF, pixels, pixels, paint)
-
-        paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
-        canvas.drawBitmap(bitmap, rect, rect, paint)
-
-        return output
+    private fun computeCurrentPositionMs(playbackState: PlaybackState?, durationMs: Long): Long {
+        if (playbackState == null) return 0L
+        val basePos = playbackState.position.coerceAtLeast(0L)
+        val elapsed = if (playbackState.state == PlaybackState.STATE_PLAYING &&
+            playbackState.lastPositionUpdateTime > 0L
+        ) {
+            ((SystemClock.elapsedRealtime() - playbackState.lastPositionUpdateTime) *
+                playbackState.playbackSpeed).toLong().coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val total = basePos + elapsed
+        return if (durationMs > 0L) total.coerceIn(0L, durationMs) else total
     }
 
-    private fun isColorDark(color: Int): Boolean {
-        val darkness = 1 - (0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)) / 255
-        return darkness >= 0.5
+    private fun syncProgressTicker(isPlaying: Boolean, settings: WidgetSettings, hasWidgets: Boolean) {
+        if (settings.showProgressBar && isPlaying && isScreenInteractive && hasWidgets) {
+            val tickInterval = if (settings.progressStyle.isAnimated) ANIMATED_TICK_MS else STRAIGHT_TICK_MS
+            progressHandler.removeCallbacks(progressRunnable)
+            isTickerActive = true
+            progressHandler.postDelayed(progressRunnable, tickInterval)
+        } else {
+            stopProgressTicker()
+        }
     }
 
-    private fun manipulateColor(color: Int, factor: Float): Int {
-        val a = Color.alpha(color)
-        val r = (Color.red(color) * factor).roundToInt()
-        val g = (Color.green(color) * factor).roundToInt()
-        val b = (Color.blue(color) * factor).roundToInt()
-        return Color.argb(
-            a,
-            min(r, 255),
-            min(g, 255),
-            min(b, 255)
-        )
+    private fun stopProgressTicker() {
+        isTickerActive = false
+        progressHandler.removeCallbacks(progressRunnable)
     }
 
     private fun updateWidgetFromSession() {
+        lastFullUpdateElapsed = SystemClock.elapsedRealtime()
         val metadata = mediaController?.metadata
         val playbackState = mediaController?.playbackState
-        
+
         if (metadata != null) {
             lastTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: lastTitle
             lastArtist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: lastArtist
             lastAlbumArt = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: lastAlbumArt
             lastMediaId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) ?: lastMediaId
+            val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
+            if (duration > 0L) {
+                lastDurationMs = duration
+            }
         }
 
         val isPlaying = playbackState?.state == PlaybackState.STATE_PLAYING
+        val positionMs = computeCurrentPositionMs(playbackState, lastDurationMs)
+        lastRenderedSecond = positionMs / 1000L
+        val settings = WidgetPrefs.load(this)
 
         val appWidgetManager = AppWidgetManager.getInstance(this)
         val componentName = ComponentName(this, SpotifyWidgetProvider::class.java)
         val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
 
         for (appWidgetId in appWidgetIds) {
-            val views = RemoteViews(packageName, R.layout.widget_spotify)
-            views.setTextViewText(R.id.track_name, lastTitle)
-            views.setTextViewText(R.id.artist_name, lastArtist)
-            
-            var color1 = Color.parseColor("#443355")
-            var color2 = Color.parseColor("#221133")
-            var textColor = Color.WHITE
-            var buttonColor = Color.WHITE
-            
-            val density = resources.displayMetrics.density
-            
-            if (lastAlbumArt != null) {
-                // Resize art to 128dp so corner radius is proportionally accurate
-                val artSizePx = (128 * density).toInt()
-                val scaledArt = Bitmap.createScaledBitmap(lastAlbumArt!!, artSizePx, artSizePx, true)
-                val cornerRadiusPx = 24f * density
-                
-                val roundedArt = getRoundedCornerBitmap(scaledArt, cornerRadiusPx)
-                views.setImageViewBitmap(R.id.album_art, roundedArt)
-                
-                val palette = Palette.from(lastAlbumArt!!).generate()
-                val dominant = palette.dominantSwatch ?: palette.mutedSwatch
-                val secondary = palette.vibrantSwatch ?: palette.darkVibrantSwatch ?: palette.mutedSwatch
-
-                if (dominant != null) {
-                    color1 = dominant.rgb
-                    color2 = if (secondary != null && secondary.rgb != dominant.rgb) {
-                        secondary.rgb
-                    } else {
-                        manipulateColor(color1, 0.6f)
-                    }
-                    
-                    textColor = if (isColorDark(color1)) Color.WHITE else Color.BLACK
-                    
-                    // Find the best contrasting theme color from the cover for the buttons
-                    val candidates = listOfNotNull(
-                        palette.vibrantSwatch,
-                        palette.lightVibrantSwatch,
-                        palette.darkVibrantSwatch,
-                        palette.mutedSwatch,
-                        palette.lightMutedSwatch,
-                        palette.darkMutedSwatch
-                    )
-                    
-                    var bestSwatch: Palette.Swatch? = null
-                    var bestContrast = -1.0
-                    
-                    for (swatch in candidates) {
-                        if (swatch.rgb == color1) continue // Skip the background color itself
-                        val contrast = ColorUtils.calculateContrast(swatch.rgb, color1)
-                        if (contrast > bestContrast) {
-                            bestContrast = contrast
-                            bestSwatch = swatch
-                        }
-                    }
-                    
-                    // If the best contrast is highly readable (>= 3.0), use it. Otherwise fallback to text color.
-                    buttonColor = if (bestSwatch != null && bestContrast >= 3.0) {
-                        bestSwatch.rgb
-                    } else {
-                        textColor
-                    }
-                }
-            } else {
-                color1 = Color.parseColor("#990011") // Neon red darkened
-                color2 = Color.parseColor("#0a0000") // Very dark red/black
-                textColor = Color.WHITE
-                buttonColor = Color.WHITE
-                
-                val defaultArt = BitmapFactory.decodeResource(resources, R.drawable.ic_launcher_foreground)
-                if (defaultArt != null) {
-                    val artSizePx = (128 * density).toInt()
-                    val scaledArt = Bitmap.createScaledBitmap(defaultArt, artSizePx, artSizePx, true)
-                    val cornerRadiusPx = 24f * density
-                    val roundedArt = getRoundedCornerBitmap(scaledArt, cornerRadiusPx)
-                    views.setImageViewBitmap(R.id.album_art, roundedArt)
-                } else {
-                    views.setImageViewResource(R.id.album_art, android.R.color.transparent)
-                }
-            }
-
-            // Generate Gradient Background Bitmap
-            val options = appWidgetManager.getAppWidgetOptions(appWidgetId)
-            var minWidth = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
-            var minHeight = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT)
-            if (minWidth <= 0) minWidth = 300
-            if (minHeight <= 0) minHeight = 120
-
-            val pxWidth = (minWidth * density).toInt()
-            val pxHeight = (minHeight * density).toInt()
-
-            val gradientBitmap = Bitmap.createBitmap(pxWidth, pxHeight, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(gradientBitmap)
-            val paint = Paint()
-            paint.isAntiAlias = true
-            
-            val shader = LinearGradient(
-                0f, 0f, pxWidth.toFloat(), pxHeight.toFloat(), 
-                color1, color2, Shader.TileMode.CLAMP
+            lastColors = WidgetRenderer.renderWidget(
+                context = this,
+                appWidgetManager = appWidgetManager,
+                appWidgetId = appWidgetId,
+                title = lastTitle,
+                artist = lastArtist,
+                albumArt = lastAlbumArt,
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = lastDurationMs,
+                wavePhase = wavePhase,
+                settings = settings
             )
-            paint.shader = shader
-            val radius = 21f * density
-            canvas.drawRoundRect(RectF(0f, 0f, pxWidth.toFloat(), pxHeight.toFloat()), radius, radius, paint)
-
-            views.setImageViewBitmap(R.id.background_image, gradientBitmap)
-
-            // Apply Text Colors
-            views.setTextColor(R.id.track_name, textColor)
-            val subColor = if (textColor == Color.WHITE) Color.parseColor("#DDDDDD") else Color.parseColor("#444444")
-            views.setTextColor(R.id.artist_name, subColor)
-            
-            // Apply icon tints using the inverted button color
-            views.setInt(R.id.btn_prev, "setColorFilter", buttonColor)
-            views.setInt(R.id.btn_play_pause, "setColorFilter", buttonColor)
-            views.setInt(R.id.btn_next, "setColorFilter", buttonColor)
-
-            // Update Play/Pause Icon
-            if (isPlaying) {
-                views.setImageViewResource(R.id.btn_play_pause, R.drawable.ic_pause_solid)
-            } else {
-                views.setImageViewResource(R.id.btn_play_pause, R.drawable.ic_play_solid)
-            }
-
-            SpotifyWidgetProvider.setupIntents(this, views)
-            
-            // Handle album art click (open Now Playing screen explicitly)
-            val nowPlayingIntent = Intent("com.spotify.mobile.android.ui.action.player.SHOW")
-            nowPlayingIntent.component = android.content.ComponentName("com.spotify.music", "com.spotify.music.MainActivity")
-            nowPlayingIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            
-            val pendingIntent = android.app.PendingIntent.getActivity(
-                this, 1, nowPlayingIntent, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            views.setOnClickPendingIntent(R.id.album_art, pendingIntent)
-
-            appWidgetManager.updateAppWidget(appWidgetId, views)
         }
+
+        syncProgressTicker(isPlaying, settings, appWidgetIds.isNotEmpty())
     }
 }
