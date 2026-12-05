@@ -1615,7 +1615,7 @@ private fun PreviewInfoAndControls(
         text = snapshot.title,
         color = titleColor,
         fontFamily = activeFont,
-        fontSize = if (isGoogleSans) 16.5f.sp else 18.sp,
+        fontSize = if (isGoogleSans) 18f.sp else 20.sp,
         fontWeight = if (isGoogleSans) FontWeight.Normal else FontWeight.Medium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis

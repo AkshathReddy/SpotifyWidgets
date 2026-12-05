@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.spotifywidgets"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "2.1.0"
     }
 
     buildTypes {

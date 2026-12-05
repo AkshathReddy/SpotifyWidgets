@@ -709,12 +709,12 @@ object WidgetRenderer {
 
         val fontScale = context.resources.configuration.fontScale.coerceIn(0.8f, 1.3f)
         val (titleSp, artistSp, showArtist) = when (bucket) {
-            WidgetSizeBucket.TINY -> Triple(13f, 11f, false)
-            WidgetSizeBucket.COMPACT_WIDE -> Triple(14f, 11.5f, true)
-            WidgetSizeBucket.MINI_TALL -> Triple(13.5f, 11.5f, true)
-            WidgetSizeBucket.STANDARD -> Triple(18f, 14f, true)
+            WidgetSizeBucket.TINY -> Triple(14.5f, 11f, false)
+            WidgetSizeBucket.COMPACT_WIDE -> Triple(15.5f, 11.5f, true)
+            WidgetSizeBucket.MINI_TALL -> Triple(15f, 11.5f, true)
+            WidgetSizeBucket.STANDARD -> Triple(20f, 14f, true)
             WidgetSizeBucket.LARGE_WIDE,
-            WidgetSizeBucket.LARGE_TALL -> Triple(19.5f, 15f, true)
+            WidgetSizeBucket.LARGE_TALL -> Triple(21.5f, 15f, true)
         }
 
         // Google Sans glyphs are slightly wider/heavier than the stock device font at equal sp,

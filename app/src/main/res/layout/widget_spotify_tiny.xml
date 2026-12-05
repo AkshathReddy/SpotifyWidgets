@@ -52,7 +52,7 @@
                     android:maxLines="1"
                     android:text="Not Playing"
                     android:textColor="#FFFFFF"
-                    android:textSize="13sp" />
+                    android:textSize="14.5sp" />
             </LinearLayout>
 
             <LinearLayout

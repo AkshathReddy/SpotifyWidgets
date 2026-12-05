@@ -52,7 +52,7 @@
                     android:maxLines="1"
                     android:text="Not Playing"
                     android:textColor="#FFFFFF"
-                    android:textSize="13.5sp" />
+                    android:textSize="15sp" />
 
                 <TextView
                     android:id="@+id/artist_name"
