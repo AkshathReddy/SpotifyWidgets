@@ -3,6 +3,10 @@ package com.example.spotifywidgets
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadata
+import android.media.session.PlaybackState
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -104,6 +108,7 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
     var settings by remember { mutableStateOf(WidgetPrefs.load(context)) }
     var hasNotificationAccess by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
     var wallpaperError by remember { mutableStateOf<String?>(null) }
+    var previewSnapshot by remember { mutableStateOf(loadLivePreviewSnapshot(context)) }
 
     var expandLayout by rememberSaveable { mutableStateOf(false) }
     var expandControls by rememberSaveable { mutableStateOf(false) }
@@ -114,6 +119,8 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasNotificationAccess = isNotificationListenerEnabled(context)
+                // One-shot refresh when entering the app; stops immediately afterwards to save power
+                previewSnapshot = loadLivePreviewSnapshot(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -171,7 +178,7 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
-        WidgetLivePreview(settings = settings)
+        WidgetLivePreview(settings = settings, snapshot = previewSnapshot)
 
         Spacer(modifier = Modifier.height(2.dp))
 
@@ -233,6 +240,42 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                 valueRange = WidgetPrefs.MIN_CORNER_RADIUS_DP..WidgetPrefs.MAX_CORNER_RADIUS_DP
             )
             SliderBoundsRow("Sharp (0 dp)", null, "Pill (36 dp)")
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        val next = !settings.enableLyrics
+                        if (!next) WidgetPrefs.setShowingLyrics(context, false)
+                        applySettings(settings.copy(enableLyrics = next))
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Tap Cover for Lyrics",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Tap the album art to show live lyrics in place of controls; tap again to return",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.enableLyrics,
+                    onCheckedChange = { checked ->
+                        if (!checked) WidgetPrefs.setShowingLyrics(context, false)
+                        applySettings(settings.copy(enableLyrics = checked))
+                    }
+                )
+            }
         }
 
         // 2. Collapsible Playback Controls
@@ -1202,13 +1245,103 @@ private fun GradientOptionRow(
     }
 }
 
+private data class PreviewTrackSnapshot(
+    val title: String,
+    val artist: String,
+    val albumArt: Bitmap?,
+    val isPlaying: Boolean,
+    val positionMs: Long,
+    val durationMs: Long,
+    val isSampleFallback: Boolean
+)
+
+private fun loadLivePreviewSnapshot(context: Context): PreviewTrackSnapshot {
+    val stored = LastPlaybackStore.load(context)
+    val controller = SpotifySessionController.findActiveSpotifyController(context)
+    val metadata = controller?.metadata
+    val playbackState = controller?.playbackState
+
+    val liveTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+    val liveArtist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
+    val liveArt = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+    val liveDuration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
+    val liveMediaId = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+
+    val title = liveTitle ?: stored.title
+    val artist = liveArtist ?: stored.artist
+    val art = liveArt ?: stored.albumArt
+    val durationMs = liveDuration ?: stored.durationMs
+
+    val stateCode = playbackState?.state
+    val isPlaying = (stateCode == PlaybackState.STATE_PLAYING || stateCode == PlaybackState.STATE_BUFFERING)
+    val positionMs = if (playbackState != null) {
+        val basePos = playbackState.position.coerceAtLeast(0L)
+        val elapsed = if (stateCode == PlaybackState.STATE_PLAYING && playbackState.lastPositionUpdateTime > 0L) {
+            ((SystemClock.elapsedRealtime() - playbackState.lastPositionUpdateTime) *
+                playbackState.playbackSpeed).toLong().coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val total = basePos + elapsed
+        if (durationMs > 0L) total.coerceIn(0L, durationMs) else total
+    } else {
+        stored.positionMs
+    }
+
+    if (liveTitle != null) {
+        LastPlaybackStore.save(
+            context = context,
+            title = title,
+            artist = artist,
+            mediaId = liveMediaId ?: stored.mediaId,
+            durationMs = durationMs,
+            positionMs = positionMs,
+            albumArt = art
+        )
+    }
+
+    val hasRealTrack = title.isNotBlank() && title != LastPlaybackStore.DEFAULT_TITLE
+    return if (hasRealTrack) {
+        PreviewTrackSnapshot(
+            title = title,
+            artist = artist,
+            albumArt = art,
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            isSampleFallback = false
+        )
+    } else {
+        PreviewTrackSnapshot(
+            title = "One Thing Right",
+            artist = "Marshmello, Kane Brown",
+            albumArt = null,
+            isPlaying = true,
+            positionMs = 101_000L,
+            durationMs = 181_000L,
+            isSampleFallback = true
+        )
+    }
+}
+
 @Composable
-private fun WidgetLivePreview(settings: WidgetSettings) {
+private fun WidgetLivePreview(
+    settings: WidgetSettings,
+    snapshot: PreviewTrackSnapshot
+) {
     val context = LocalContext.current
     val radius = settings.cornerRadiusDp.dp
-    val c1 = Color(settings.gradientStyle.previewColor1)
-    val c2 = Color(settings.gradientStyle.previewColor2)
-    val c3 = Color(settings.gradientStyle.previewColor3)
+
+    val dynamicColors = remember(snapshot.albumArt, settings.gradientStyle, snapshot.isSampleFallback) {
+        if (snapshot.albumArt != null) {
+            WidgetRenderer.resolveColors(snapshot.albumArt, settings.gradientStyle)
+        } else {
+            null
+        }
+    }
+    val c1 = dynamicColors?.let { Color(it.color1) } ?: Color(settings.gradientStyle.previewColor1)
+    val c2 = dynamicColors?.let { Color(it.color2) } ?: Color(settings.gradientStyle.previewColor2)
+    val c3 = dynamicColors?.let { Color(it.color3) } ?: Color(settings.gradientStyle.previewColor3)
 
     val wallpaperPreviewData: Pair<ImageBitmap, Boolean>? = remember(
         settings.gradientStyle,
@@ -1245,16 +1378,45 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
         }
     }
 
-    val isDarkPreview = wallpaperPreviewData?.second ?: true
-    val titleColor = if (isDarkPreview) Color.White else Color(0xFF141414)
-    val subColor = if (isDarkPreview) Color(0xFFDDDDDD) else Color(0xFF3E3E3E)
-    val accentColor = when {
-        wallpaperPreviewData != null -> titleColor
-        else -> Color(0xFFFFDE38)
+    val albumBlurBackdrop: ImageBitmap? = remember(snapshot.albumArt, settings.gradientStyle, wallpaperPreviewData) {
+        val art = snapshot.albumArt
+        val wantsAlbumBlur = (settings.gradientStyle == GradientStyle.GLASSY_BLUR ||
+            settings.gradientStyle == GradientStyle.GLASSY_GAUSSIAN ||
+            (settings.gradientStyle == GradientStyle.GLASSY_WALLPAPER && wallpaperPreviewData == null))
+        if (!wantsAlbumBlur || art == null) {
+            null
+        } else if (settings.gradientStyle == GradientStyle.GLASSY_BLUR) {
+            val cropped = WidgetRenderer.centerCropBitmap(art, 64, 32)
+            WidgetRenderer.fastBoxBlur(cropped, radius = 6, passes = 3).asImageBitmap()
+        } else {
+            val cropped = WidgetRenderer.centerCropBitmap(art, 128, 64)
+            WidgetRenderer.gaussianBlur(cropped, radius = 12, sigma = 6.0f).asImageBitmap()
+        }
     }
 
+    val isDarkPreview = wallpaperPreviewData?.second
+        ?: dynamicColors?.let { androidx.core.graphics.ColorUtils.calculateLuminance(it.textColor) > 0.5 }
+        ?: true
+    val titleColor = if (wallpaperPreviewData != null) {
+        if (isDarkPreview) Color.White else Color(0xFF141414)
+    } else {
+        dynamicColors?.let { Color(it.textColor) } ?: Color.White
+    }
+    val subColor = if (wallpaperPreviewData != null) {
+        if (isDarkPreview) Color(0xFFDDDDDD) else Color(0xFF3E3E3E)
+    } else {
+        dynamicColors?.let { Color(it.subTextColor) } ?: Color(0xFFDDDDDD)
+    }
+    val accentColor = when {
+        wallpaperPreviewData != null -> titleColor
+        dynamicColors != null -> Color(dynamicColors.buttonColor)
+        else -> Color(0xFFFFDE38)
+    }
+    val artImageBitmap = remember(snapshot.albumArt) { snapshot.albumArt?.asImageBitmap() }
+
     val activeAnim = settings.configFor(settings.progressStyle)
-    val durationMs = (1400f / activeAnim.speed).roundToInt().coerceIn(350, 5600)
+    val baseDuration = if (settings.progressStyle == ProgressStyle.WAVY) 2850f else 1400f
+    val durationMs = (baseDuration / activeAnim.speed).roundToInt().coerceIn(350, 11400)
     val wavePhase = if (settings.showProgressBar && settings.progressStyle.isAnimated) {
         key(settings.progressStyle, activeAnim.speed) {
             val transition = rememberInfiniteTransition(label = "wave")
@@ -1312,20 +1474,26 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
             .background(gradientBrushForStyle(settings.gradientStyle, c1, c2, c3, bgPhase))
             .then(previewBorderModifier)
     ) {
-        if (wallpaperPreviewData != null) {
+        val backdropImage = wallpaperPreviewData?.first ?: albumBlurBackdrop
+        if (backdropImage != null) {
             Image(
-                bitmap = wallpaperPreviewData.first,
+                bitmap = backdropImage,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
+            val scrimColor = if (wallpaperPreviewData != null) {
+                if (isDarkPreview) Color(0xFF0C1016).copy(alpha = 0.25f)
+                else Color.White.copy(alpha = 0.33f)
+            } else if (isDarkPreview) {
+                c3.copy(alpha = 0.49f)
+            } else {
+                Color.White.copy(alpha = 0.37f)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        if (isDarkPreview) Color(0xFF0C1016).copy(alpha = 0.25f)
-                        else Color.White.copy(alpha = 0.33f)
-                    )
+                    .background(scrimColor)
             )
         }
         if (settings.gradientStyle.isGlassy) {
@@ -1341,19 +1509,30 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
         }
         if (settings.displayMode == WidgetDisplayMode.LEFT_THIRD) {
             Row(modifier = Modifier.fillMaxSize()) {
-                SampleAlbumArt(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(
-                            RoundedCornerShape(
-                                topStart = radius,
-                                bottomStart = radius,
-                                topEnd = 0.dp,
-                                bottomEnd = 0.dp
-                            )
-                        )
+                val artClipShape = RoundedCornerShape(
+                    topStart = radius,
+                    bottomStart = radius,
+                    topEnd = 0.dp,
+                    bottomEnd = 0.dp
                 )
+                if (artImageBitmap != null) {
+                    Image(
+                        bitmap = artImageBitmap,
+                        contentDescription = snapshot.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(artClipShape)
+                    )
+                } else {
+                    SampleAlbumArt(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(artClipShape)
+                    )
+                }
                 Column(
                     modifier = Modifier
                         .weight(2f)
@@ -1363,6 +1542,7 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
                 ) {
                     PreviewInfoAndControls(
                         settings = settings,
+                        snapshot = snapshot,
                         wavePhase = wavePhase,
                         titleColor = titleColor,
                         subTextColor = subColor,
@@ -1378,11 +1558,22 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
                     .padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                SampleAlbumArt(
-                    modifier = Modifier
-                        .size(104.dp)
-                        .clip(RoundedCornerShape(artRadius))
-                )
+                if (artImageBitmap != null) {
+                    Image(
+                        bitmap = artImageBitmap,
+                        contentDescription = snapshot.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(104.dp)
+                            .clip(RoundedCornerShape(artRadius))
+                    )
+                } else {
+                    SampleAlbumArt(
+                        modifier = Modifier
+                            .size(104.dp)
+                            .clip(RoundedCornerShape(artRadius))
+                    )
+                }
                 Spacer(modifier = Modifier.width(16.dp))
                 Column(
                     modifier = Modifier
@@ -1392,6 +1583,7 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
                 ) {
                     PreviewInfoAndControls(
                         settings = settings,
+                        snapshot = snapshot,
                         wavePhase = wavePhase,
                         titleColor = titleColor,
                         subTextColor = subColor,
@@ -1406,41 +1598,50 @@ private fun WidgetLivePreview(settings: WidgetSettings) {
 @Composable
 private fun PreviewInfoAndControls(
     settings: WidgetSettings,
+    snapshot: PreviewTrackSnapshot,
     wavePhase: Float,
     titleColor: Color,
     subTextColor: Color,
     accentColor: Color
 ) {
-    val activeFont = if (settings.widgetFont == WidgetFont.GOOGLE_SANS) {
+    val isGoogleSans = (settings.widgetFont == WidgetFont.GOOGLE_SANS)
+    val activeFont = if (isGoogleSans) {
         GoogleSansFamily
     } else {
         FontFamily.Default
     }
 
     Text(
-        text = "One Thing Right",
+        text = snapshot.title,
         color = titleColor,
         fontFamily = activeFont,
-        fontSize = 18.sp,
-        fontWeight = FontWeight.Medium,
+        fontSize = if (isGoogleSans) 16.5f.sp else 18.sp,
+        fontWeight = if (isGoogleSans) FontWeight.Normal else FontWeight.Medium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
     Text(
-        text = "Marshmello, Kane Brown",
+        text = snapshot.artist,
         color = subTextColor,
         fontFamily = activeFont,
-        fontSize = 14.sp,
+        fontSize = if (isGoogleSans) 13.sp else 14.sp,
         fontWeight = FontWeight.Normal,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
 
+    val fraction = if (snapshot.durationMs > 0L) {
+        (snapshot.positionMs.toFloat() / snapshot.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0.55f
+    }
+
     if (settings.showProgressBar) {
         val animCfg = settings.configFor(settings.progressStyle)
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
         PreviewProgressCanvas(
             progressStyle = settings.progressStyle,
+            fraction = fraction,
             wavePhase = wavePhase,
             waveHeightScale = animCfg.heightScale,
             waveLengthScale = animCfg.lengthScale,
@@ -1453,16 +1654,26 @@ private fun PreviewInfoAndControls(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("1:41", color = subTextColor, fontFamily = activeFont, fontSize = 10.sp)
-            Text("3:01", color = subTextColor, fontFamily = activeFont, fontSize = 10.sp)
+            Text(
+                text = WidgetRenderer.formatDuration(snapshot.positionMs),
+                color = subTextColor,
+                fontFamily = activeFont,
+                fontSize = 10.sp
+            )
+            Text(
+                text = if (snapshot.durationMs > 0L) WidgetRenderer.formatDuration(snapshot.durationMs) else "--:--",
+                color = subTextColor,
+                fontFamily = activeFont,
+                fontSize = 10.sp
+            )
         }
         Spacer(modifier = Modifier.height(4.dp))
     } else {
         Spacer(modifier = Modifier.height(26.dp))
     }
 
-    val maxSideBtn = if (settings.showProgressBar) 46f else 42f
-    val maxCenterBtn = if (settings.showProgressBar) 60f else 54f
+    val maxSideBtn = if (settings.showProgressBar) 38f else 42f
+    val maxCenterBtn = if (settings.showProgressBar) 48f else 54f
     val sideDp = (38f * settings.buttonScale).coerceIn(24f, maxSideBtn).dp
     val centerDp = (50f * settings.buttonScale).coerceIn(32f, maxCenterBtn).dp
     Row(
@@ -1470,7 +1681,7 @@ private fun PreviewInfoAndControls(
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Canvas(modifier = Modifier.size(sideDp)) {
+        Canvas(modifier = Modifier.size(sideDp).aspectRatio(1f)) {
             drawPreviewButtonIcon(
                 style = settings.buttonStyle,
                 isPlayPause = false,
@@ -1481,18 +1692,18 @@ private fun PreviewInfoAndControls(
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
-        Canvas(modifier = Modifier.size(centerDp)) {
+        Canvas(modifier = Modifier.size(centerDp).aspectRatio(1f)) {
             drawPreviewButtonIcon(
                 style = settings.buttonStyle,
                 isPlayPause = true,
-                isPause = true,
+                isPause = snapshot.isPlaying,
                 isPrev = false,
                 accentColor = accentColor,
                 sizePx = size.minDimension
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
-        Canvas(modifier = Modifier.size(sideDp)) {
+        Canvas(modifier = Modifier.size(sideDp).aspectRatio(1f)) {
             drawPreviewButtonIcon(
                 style = settings.buttonStyle,
                 isPlayPause = false,
@@ -1508,6 +1719,7 @@ private fun PreviewInfoAndControls(
 @Composable
 private fun PreviewProgressCanvas(
     progressStyle: ProgressStyle,
+    fraction: Float,
     wavePhase: Float,
     waveHeightScale: Float,
     waveLengthScale: Float,
@@ -1515,7 +1727,6 @@ private fun PreviewProgressCanvas(
     trackColor: Color,
     accentColor: Color
 ) {
-    val fraction = 0.55f
     val signedPhase = if (reverseFlow) -wavePhase else wavePhase
     val scalesHeight = (progressStyle == ProgressStyle.EQUALIZER_BARS ||
         progressStyle == ProgressStyle.WAVY ||
@@ -1531,27 +1742,37 @@ private fun PreviewProgressCanvas(
         when (progressStyle) {
             ProgressStyle.WAVY,
             ProgressStyle.DUAL_WAVE -> {
-                val strokeW = 2.4.dp.toPx()
+                val isDual = (progressStyle == ProgressStyle.DUAL_WAVE)
+                val strokeW = (if (isDual) 2.3f else 2.1f).dp.toPx()
                 val pad = strokeW
                 val progressX = pad + (size.width - pad * 2f) * fraction
+                val thumbW = 2.8.dp.toPx()
+                val thumbH = 10.4.dp.toPx().coerceAtMost(size.height * 0.88f)
                 drawLine(
                     color = trackColor,
-                    start = Offset(progressX + strokeW * 1.4f, centerY),
+                    start = Offset(progressX + thumbW * 1.4f, centerY),
                     end = Offset(size.width - pad, centerY),
                     strokeWidth = strokeW * 0.9f,
                     cap = StrokeCap.Round
                 )
-                val amplitude = (3.1.dp.toPx() * waveHeightScale).coerceAtMost(size.height * 0.42f)
-                val wavelength = (17.dp.toPx() * waveLengthScale).coerceAtLeast(6.dp.toPx())
-                val taperWidth = 4.5.dp.toPx()
+                val amplitude = ((if (isDual) 2.8 else 2.0).dp.toPx() * waveHeightScale)
+                    .coerceAtMost(size.height * 0.36f)
+                val wavelength = ((if (isDual) 22.0 else 26.0).dp.toPx() * waveLengthScale)
+                    .coerceAtLeast(8.dp.toPx())
+                val taperWidth = 10.dp.toPx().coerceAtMost((progressX - pad) * 0.45f)
 
-                if (progressStyle == ProgressStyle.DUAL_WAVE) {
+                if (isDual) {
                     val path2 = Path()
                     var x2 = pad
                     var first2 = true
                     while (x2 <= progressX) {
-                        val taper = ((progressX - x2) / taperWidth).coerceIn(0f, 1f)
-                        val angle = ((x2 - pad) / wavelength) * (2.0 * PI) - signedPhase + PI * 0.65
+                        val distToEnd = progressX - x2
+                        val taper = if (taperWidth > 0f && distToEnd < taperWidth) {
+                            0.5f * (1f - cos(PI * (distToEnd / taperWidth)).toFloat())
+                        } else {
+                            1f
+                        }
+                        val angle = ((x2 - pad) / wavelength) * (2.0 * PI) + signedPhase + PI * 0.65
                         val y = centerY + (amplitude * 0.78f * taper * sin(angle)).toFloat()
                         if (first2) {
                             path2.moveTo(x2, y)
@@ -1559,7 +1780,7 @@ private fun PreviewProgressCanvas(
                         } else {
                             path2.lineTo(x2, y)
                         }
-                        x2 += 3f
+                        x2 += 2.5f
                     }
                     path2.lineTo(progressX, centerY)
                     drawPath(
@@ -1573,8 +1794,13 @@ private fun PreviewProgressCanvas(
                 var x = pad
                 var first = true
                 while (x <= progressX) {
-                    val taper = ((progressX - x) / taperWidth).coerceIn(0f, 1f)
-                    val angle = ((x - pad) / wavelength) * (2.0 * PI) + signedPhase
+                    val distToEnd = progressX - x
+                    val taper = if (taperWidth > 0f && distToEnd < taperWidth) {
+                        0.5f * (1f - cos(PI * (distToEnd / taperWidth)).toFloat())
+                    } else {
+                        1f
+                    }
+                    val angle = ((x - pad) / wavelength) * (2.0 * PI) - signedPhase
                     val y = centerY + (amplitude * taper * sin(angle)).toFloat()
                     if (first) {
                         path.moveTo(x, y)
@@ -1582,7 +1808,7 @@ private fun PreviewProgressCanvas(
                     } else {
                         path.lineTo(x, y)
                     }
-                    x += 3f
+                    x += 2.5f
                 }
                 path.lineTo(progressX, centerY)
                 drawPath(
@@ -1591,8 +1817,6 @@ private fun PreviewProgressCanvas(
                     style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
 
-                val thumbW = 2.6.dp.toPx()
-                val thumbH = 9.2.dp.toPx().coerceAtMost(size.height * 0.92f)
                 drawRoundRect(
                     color = accentColor,
                     topLeft = Offset(progressX - thumbW / 2f, centerY - thumbH / 2f),
@@ -1716,6 +1940,10 @@ private fun DrawScope.drawPreviewButtonIcon(
         Color.White
     }
 
+    val circleCenter = Offset(size.width / 2f, size.height / 2f)
+    val originX = (size.width - sizePx) / 2f
+    val originY = (size.height - sizePx) / 2f
+
     var scaleInside = 1f
     var glyphColor = accentColor
 
@@ -1723,7 +1951,7 @@ private fun DrawScope.drawPreviewButtonIcon(
         ButtonStyle.SOLID -> scaleInside = 1f
         ButtonStyle.SPOTIFY_CIRCLE -> {
             if (isPlayPause) {
-                drawCircle(color = accentColor, radius = sizePx * 0.46f)
+                drawCircle(color = accentColor, radius = sizePx * 0.46f, center = circleCenter)
                 glyphColor = contrastColor
                 scaleInside = 0.68f
             } else {
@@ -1733,7 +1961,8 @@ private fun DrawScope.drawPreviewButtonIcon(
         ButtonStyle.GLASS_PILL -> {
             drawCircle(
                 color = accentColor.copy(alpha = if (isPlayPause) 0.23f else 0.14f),
-                radius = sizePx * 0.46f
+                radius = sizePx * 0.46f,
+                center = circleCenter
             )
             scaleInside = if (isPlayPause) 0.68f else 0.72f
         }
@@ -1742,6 +1971,7 @@ private fun DrawScope.drawPreviewButtonIcon(
                 drawCircle(
                     color = accentColor,
                     radius = sizePx * 0.44f,
+                    center = circleCenter,
                     style = Stroke(width = (sizePx * 0.06f).coerceAtLeast(2f))
                 )
                 scaleInside = 0.64f
@@ -1753,6 +1983,8 @@ private fun DrawScope.drawPreviewButtonIcon(
     }
 
     val offset = sizePx * (1f - scaleInside) / 2f
+    val gx = originX + offset
+    val gy = originY + offset
     val u = (sizePx * scaleInside) / 24f
 
     when {
@@ -1760,45 +1992,54 @@ private fun DrawScope.drawPreviewButtonIcon(
             val r = if (rounded) CornerRadius(u, u) else CornerRadius.Zero
             drawRoundRect(
                 color = glyphColor,
-                topLeft = Offset(offset + 6f * u, offset + 5f * u),
+                topLeft = Offset(gx + 6f * u, gy + 5f * u),
                 size = Size(4f * u, 14f * u),
                 cornerRadius = r
             )
             drawRoundRect(
                 color = glyphColor,
-                topLeft = Offset(offset + 14f * u, offset + 5f * u),
+                topLeft = Offset(gx + 14f * u, gy + 5f * u),
                 size = Size(4f * u, 14f * u),
                 cornerRadius = r
             )
+        }
+        isPlayPause && !isPause -> {
+            val tri = Path().apply {
+                moveTo(gx + 8f * u, gy + 5.14f * u)
+                lineTo(gx + 8f * u, gy + 19.14f * u)
+                lineTo(gx + 19f * u, gy + 12.14f * u)
+                close()
+            }
+            drawPath(tri, color = glyphColor)
         }
         isPrev -> {
             val r = if (rounded) CornerRadius(u * 0.8f, u * 0.8f) else CornerRadius.Zero
             drawRoundRect(
                 color = glyphColor,
-                topLeft = Offset(offset + 6f * u, offset + 6f * u),
+                topLeft = Offset(gx + 6f * u, gy + 6f * u),
                 size = Size(2f * u, 12f * u),
                 cornerRadius = r
             )
             val tri = Path().apply {
-                moveTo(offset + 9.5f * u, offset + 12f * u)
-                lineTo(offset + 18f * u, offset + 18f * u)
-                lineTo(offset + 18f * u, offset + 6f * u)
+                moveTo(gx + 9.5f * u, gy + 12f * u)
+                lineTo(gx + 18f * u, gy + 18f * u)
+                lineTo(gx + 18f * u, gy + 6f * u)
                 close()
             }
             drawPath(tri, color = glyphColor)
         }
         else -> {
             val tri = Path().apply {
-                moveTo(offset + 6f * u, offset + 18f * u)
-                lineTo(offset + 14.5f * u, offset + 12f * u)
-                lineTo(offset + 6f * u, offset + 6f * u)
+                moveTo(gx + 6f * u, gy + 18f * u)
+                lineTo(gx + 14.5f * u, gy + 12f * u)
+                lineTo(gx + 6f * u, gy + 6f * u)
                 close()
             }
             drawPath(tri, color = glyphColor)
             val r = if (rounded) CornerRadius(u * 0.8f, u * 0.8f) else CornerRadius.Zero
             drawRoundRect(
                 color = glyphColor,
-                topLeft = Offset(offset + 16f * u, offset + 6f * u),
+                topLeft = Offset(gx + 16f * u, gy + 6f * u),
                 size = Size(2f * u, 12f * u),
                 cornerRadius = r
             )

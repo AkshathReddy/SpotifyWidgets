@@ -266,6 +266,7 @@ data class WidgetSettings(
     val displayMode: WidgetDisplayMode = WidgetDisplayMode.SQUARE,
     val buttonStyle: ButtonStyle = ButtonStyle.SOLID,
     val buttonScale: Float = WidgetPrefs.DEFAULT_BUTTON_SCALE,
+    val enableLyrics: Boolean = false,
     val wallpaperOffsetX: Float = WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_X,
     val wallpaperOffsetY: Float = WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_Y,
     val wallpaperBlurStrength: Float = WidgetPrefs.DEFAULT_WALLPAPER_BLUR,
@@ -296,6 +297,8 @@ object WidgetPrefs {
     private const val KEY_DISPLAY_MODE = "display_mode"
     private const val KEY_BUTTON_STYLE = "button_style"
     private const val KEY_BUTTON_SCALE = "button_scale"
+    private const val KEY_ENABLE_LYRICS = "enable_lyrics"
+    private const val KEY_SHOWING_LYRICS = "showing_lyrics"
     private const val KEY_WALLPAPER_OFFSET_X = "wallpaper_offset_x"
     private const val KEY_WALLPAPER_OFFSET_Y = "wallpaper_offset_y"
     private const val KEY_WALLPAPER_BLUR = "wallpaper_blur_strength"
@@ -380,6 +383,7 @@ object WidgetPrefs {
             ),
             buttonScale = p.getFloat(KEY_BUTTON_SCALE, DEFAULT_BUTTON_SCALE)
                 .coerceIn(MIN_BUTTON_SCALE, MAX_BUTTON_SCALE),
+            enableLyrics = p.getBoolean(KEY_ENABLE_LYRICS, false),
             wallpaperOffsetX = p.getFloat(KEY_WALLPAPER_OFFSET_X, DEFAULT_WALLPAPER_OFFSET_X)
                 .coerceIn(0f, 1f),
             wallpaperOffsetY = p.getFloat(KEY_WALLPAPER_OFFSET_Y, DEFAULT_WALLPAPER_OFFSET_Y)
@@ -405,6 +409,7 @@ object WidgetPrefs {
             .putString(KEY_DISPLAY_MODE, settings.displayMode.id)
             .putString(KEY_BUTTON_STYLE, settings.buttonStyle.id)
             .putFloat(KEY_BUTTON_SCALE, settings.buttonScale.coerceIn(MIN_BUTTON_SCALE, MAX_BUTTON_SCALE))
+            .putBoolean(KEY_ENABLE_LYRICS, settings.enableLyrics)
             .putFloat(KEY_WALLPAPER_OFFSET_X, settings.wallpaperOffsetX.coerceIn(0f, 1f))
             .putFloat(KEY_WALLPAPER_OFFSET_Y, settings.wallpaperOffsetY.coerceIn(0f, 1f))
             .putFloat(KEY_WALLPAPER_BLUR, settings.wallpaperBlurStrength.coerceIn(MIN_WALLPAPER_BLUR, MAX_WALLPAPER_BLUR))
@@ -430,5 +435,13 @@ object WidgetPrefs {
             action = ACTION_SETTINGS_UPDATED
         }
         context.sendBroadcast(providerRefresh)
+    }
+
+    fun isShowingLyrics(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_SHOWING_LYRICS, false)
+    }
+
+    fun setShowingLyrics(context: Context, showing: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOWING_LYRICS, showing).apply()
     }
 }

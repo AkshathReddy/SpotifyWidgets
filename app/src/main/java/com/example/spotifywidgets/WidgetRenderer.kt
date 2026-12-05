@@ -18,6 +18,8 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
+import android.text.Layout
+import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.SizeF
@@ -274,7 +276,9 @@ object WidgetRenderer {
         durationMs: Long,
         wavePhase: Float,
         bgPhase: Float = 0f,
-        settings: WidgetSettings
+        settings: WidgetSettings,
+        showLyrics: Boolean = settings.enableLyrics && WidgetPrefs.isShowingLyrics(context),
+        lyrics: TrackLyrics? = null
     ): WidgetColors {
         val (widthDp, heightDp) = getWidgetSizeDp(context, appWidgetManager, appWidgetId)
         val bucket = classifySize(widthDp, heightDp)
@@ -332,6 +336,16 @@ object WidgetRenderer {
 
         val artSizeDp = squareArtSizeDp(bucket, widthDp, heightDp)
         val sourceArt = albumArt ?: BitmapFactory.decodeResource(context.resources, R.drawable.ic_launcher_foreground)
+        val (sideBtnDp, centerBtnDp) = computeButtonSizesDp(
+            bucket = bucket,
+            displayMode = settings.displayMode,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            artSizeDp = artSizeDp,
+            requestedScale = settings.buttonScale,
+            showProgressBar = settings.showProgressBar
+        )
+
         if (sourceArt != null) {
             val artBitmap = if (settings.displayMode == WidgetDisplayMode.LEFT_THIRD) {
                 createLeftThirdArtBitmap(
@@ -355,16 +369,6 @@ object WidgetRenderer {
         } else {
             views.setImageViewResource(R.id.album_art, android.R.color.transparent)
         }
-
-        val (sideBtnDp, centerBtnDp) = computeButtonSizesDp(
-            bucket = bucket,
-            displayMode = settings.displayMode,
-            widthDp = widthDp,
-            heightDp = heightDp,
-            artSizeDp = artSizeDp,
-            requestedScale = settings.buttonScale,
-            showProgressBar = settings.showProgressBar
-        )
 
         views.setImageViewBitmap(
             R.id.btn_play_pause,
@@ -460,7 +464,34 @@ object WidgetRenderer {
             includeTimestamps = true
         )
 
-        SpotifyWidgetProvider.setupIntents(context, views)
+        applyLyricsOrControls(
+            context = context,
+            views = views,
+            bucket = bucket,
+            displayMode = settings.displayMode,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            artSizeDp = artSizeDp,
+            sideBtnDp = sideBtnDp,
+            centerBtnDp = centerBtnDp,
+            density = density,
+            densityDpi = densityDpi,
+            showProgress = settings.showProgressBar,
+            widgetFont = settings.widgetFont,
+            showLyrics = settings.enableLyrics && showLyrics,
+            lyrics = lyrics,
+            title = title,
+            artist = artist,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            colors = effectiveColors
+        )
+
+        SpotifyWidgetProvider.setupIntents(
+            context = context,
+            views = views,
+            enableLyrics = settings.enableLyrics
+        )
         appWidgetManager.updateAppWidget(appWidgetId, views)
         return effectiveColors
     }
@@ -478,9 +509,13 @@ object WidgetRenderer {
         settings: WidgetSettings,
         updateProgress: Boolean,
         updateBackground: Boolean,
-        updateTimestamps: Boolean
+        updateTimestamps: Boolean,
+        updateLyrics: Boolean = false,
+        title: String = "",
+        artist: String = "",
+        lyrics: TrackLyrics? = null
     ) {
-        if (!updateProgress && !updateBackground) return
+        if (!updateProgress && !updateBackground && !updateLyrics) return
         val (widthDp, heightDp) = getWidgetSizeDp(context, appWidgetManager, appWidgetId)
         val bucket = classifySize(widthDp, heightDp)
         val layoutRes = selectLayoutRes(bucket, settings.displayMode)
@@ -503,17 +538,17 @@ object WidgetRenderer {
             views.setImageViewBitmap(R.id.background_image, bgBitmap)
         }
 
+        val artSizeDp = squareArtSizeDp(bucket, widthDp, heightDp)
+        val (sideBtnDp, centerBtnDp) = computeButtonSizesDp(
+            bucket = bucket,
+            displayMode = settings.displayMode,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            artSizeDp = artSizeDp,
+            requestedScale = settings.buttonScale,
+            showProgressBar = settings.showProgressBar
+        )
         if (updateProgress && settings.showProgressBar) {
-            val artSizeDp = squareArtSizeDp(bucket, widthDp, heightDp)
-            val (_, centerBtnDp) = computeButtonSizesDp(
-                bucket = bucket,
-                displayMode = settings.displayMode,
-                widthDp = widthDp,
-                heightDp = heightDp,
-                artSizeDp = artSizeDp,
-                requestedScale = settings.buttonScale,
-                showProgressBar = true
-            )
             val animConfig = settings.configFor(settings.progressStyle)
             applyProgressToViews(
                 context = context,
@@ -537,6 +572,31 @@ object WidgetRenderer {
                 durationMs = durationMs,
                 colors = colors,
                 includeTimestamps = updateTimestamps
+            )
+        }
+
+        if (updateLyrics && settings.enableLyrics) {
+            applyLyricsOrControls(
+                context = context,
+                views = views,
+                bucket = bucket,
+                displayMode = settings.displayMode,
+                widthDp = widthDp,
+                heightDp = heightDp,
+                artSizeDp = artSizeDp,
+                sideBtnDp = sideBtnDp,
+                centerBtnDp = centerBtnDp,
+                density = density,
+                densityDpi = densityDpi,
+                showProgress = settings.showProgressBar,
+                widgetFont = settings.widgetFont,
+                showLyrics = true,
+                lyrics = lyrics,
+                title = title,
+                artist = artist,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                colors = colors
             )
         }
 
@@ -592,7 +652,7 @@ object WidgetRenderer {
             WidgetSizeBucket.COMPACT_WIDE -> heightDp - 16f
             WidgetSizeBucket.MINI_TALL -> heightDp * 0.34f
             WidgetSizeBucket.STANDARD -> if (showProgressBar) {
-                heightDp * 0.42f
+                min(heightDp * 0.36f, (heightDp - 96f).coerceAtLeast(30f))
             } else {
                 min(heightDp * 0.42f, (heightDp - 96f).coerceAtLeast(34f))
             }
@@ -647,6 +707,7 @@ object WidgetRenderer {
         val scale = if (rawPxW > MAX_TEXT_WIDTH_PX) MAX_TEXT_WIDTH_PX.toFloat() / rawPxW else 1f
         val pxW = (rawPxW * scale).roundToInt().coerceAtLeast(48)
 
+        val fontScale = context.resources.configuration.fontScale.coerceIn(0.8f, 1.3f)
         val (titleSp, artistSp, showArtist) = when (bucket) {
             WidgetSizeBucket.TINY -> Triple(13f, 11f, false)
             WidgetSizeBucket.COMPACT_WIDE -> Triple(14f, 11.5f, true)
@@ -656,14 +717,16 @@ object WidgetRenderer {
             WidgetSizeBucket.LARGE_TALL -> Triple(19.5f, 15f, true)
         }
 
-        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = getGoogleSansMedium(context)
-            textSize = titleSp * density * scale
+        // Google Sans glyphs are slightly wider/heavier than the stock device font at equal sp,
+        // so scale gently by ~0.90x and use regular weight to match thickness & visual footprint.
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = getGoogleSansRegular(context)
+            textSize = titleSp * 0.90f * density * fontScale * scale
             color = titleColor
         }
-        val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface = getGoogleSansRegular(context)
-            textSize = artistSp * density * scale
+            textSize = artistSp * 0.92f * density * fontScale * scale
             color = artistColor
         }
 
@@ -708,9 +771,10 @@ object WidgetRenderer {
         densityDpi: Int,
         color: Int
     ): Bitmap {
-        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        val fontScale = context.resources.configuration.fontScale.coerceIn(0.8f, 1.3f)
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface = getGoogleSansRegular(context)
-            textSize = 10.5f * density
+            textSize = 10.5f * 0.92f * density * fontScale
             this.color = color
         }
         val fm = paint.fontMetrics
@@ -1015,6 +1079,230 @@ object WidgetRenderer {
         }
     }
 
+    private fun applyLyricsOrControls(
+        context: Context,
+        views: RemoteViews,
+        bucket: WidgetSizeBucket,
+        displayMode: WidgetDisplayMode,
+        widthDp: Float,
+        heightDp: Float,
+        artSizeDp: Float,
+        sideBtnDp: Float,
+        centerBtnDp: Float,
+        density: Float,
+        densityDpi: Int,
+        showProgress: Boolean,
+        widgetFont: WidgetFont,
+        showLyrics: Boolean,
+        lyrics: TrackLyrics?,
+        title: String,
+        artist: String,
+        positionMs: Long,
+        durationMs: Long,
+        colors: WidgetColors
+    ) {
+        if (!showLyrics) {
+            if (bucket == WidgetSizeBucket.TINY) {
+                views.setViewVisibility(R.id.btn_play_pause, View.VISIBLE)
+            } else {
+                views.setViewVisibility(R.id.controls_container, View.VISIBLE)
+            }
+            views.setViewVisibility(R.id.lyrics_image, View.GONE)
+            return
+        }
+
+        if (bucket == WidgetSizeBucket.TINY) {
+            views.setViewVisibility(R.id.btn_play_pause, View.GONE)
+        } else {
+            views.setViewVisibility(R.id.controls_container, View.GONE)
+        }
+        views.setViewVisibility(R.id.lyrics_image, View.VISIBLE)
+
+        val effectiveLyrics = lyrics ?: LyricsRepository.getCached(title, artist)
+        val bmp = createLyricsBitmap(
+            context = context,
+            bucket = bucket,
+            displayMode = displayMode,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            artSizeDp = artSizeDp,
+            sideBtnDp = sideBtnDp,
+            centerBtnDp = centerBtnDp,
+            density = density,
+            densityDpi = densityDpi,
+            showProgress = showProgress,
+            widgetFont = widgetFont,
+            lyrics = effectiveLyrics,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            colors = colors
+        )
+        views.setImageViewBitmap(R.id.lyrics_image, bmp)
+    }
+
+    private fun createLyricsBitmap(
+        context: Context,
+        bucket: WidgetSizeBucket,
+        displayMode: WidgetDisplayMode,
+        widthDp: Float,
+        heightDp: Float,
+        artSizeDp: Float,
+        sideBtnDp: Float,
+        centerBtnDp: Float,
+        density: Float,
+        densityDpi: Int,
+        showProgress: Boolean,
+        widgetFont: WidgetFont,
+        lyrics: TrackLyrics?,
+        positionMs: Long,
+        durationMs: Long,
+        colors: WidgetColors
+    ): Bitmap {
+        val availWidthDp = when {
+            displayMode == WidgetDisplayMode.LEFT_THIRD && bucket == WidgetSizeBucket.TINY ->
+                (widthDp * 2f / 3f) * 0.42f
+            displayMode == WidgetDisplayMode.LEFT_THIRD && bucket == WidgetSizeBucket.COMPACT_WIDE ->
+                (sideBtnDp * 2f + centerBtnDp + 20f).coerceAtLeast(88f)
+            displayMode == WidgetDisplayMode.LEFT_THIRD ->
+                (widthDp * 2f / 3f) - 28f
+            bucket == WidgetSizeBucket.TINY ->
+                max(56f, centerBtnDp + 16f)
+            bucket == WidgetSizeBucket.COMPACT_WIDE ->
+                (sideBtnDp * 2f + centerBtnDp + 24f).coerceAtLeast(96f)
+            bucket == WidgetSizeBucket.MINI_TALL ->
+                widthDp - 24f
+            bucket == WidgetSizeBucket.LARGE_TALL ->
+                widthDp - 36f
+            else ->
+                widthDp - 32f - artSizeDp - 14f
+        }.coerceIn(56f, 440f)
+
+        val availHeightDp = when (bucket) {
+            WidgetSizeBucket.TINY -> (heightDp - 14f).coerceIn(28f, 52f)
+            WidgetSizeBucket.COMPACT_WIDE -> (heightDp - 16f).coerceIn(32f, 64f)
+            WidgetSizeBucket.MINI_TALL -> if (showProgress) 34f else 48f
+            WidgetSizeBucket.STANDARD -> if (showProgress) 46f else (heightDp - 86f).coerceIn(52f, 82f)
+            WidgetSizeBucket.LARGE_WIDE -> if (showProgress) 64f else (heightDp - 96f).coerceIn(66f, 112f)
+            WidgetSizeBucket.LARGE_TALL -> if (showProgress) 62f else (heightDp - artSizeDp - 96f).coerceIn(58f, 108f)
+        }
+
+        val rawPxW = (availWidthDp * density).roundToInt().coerceAtLeast(48)
+        val scale = if (rawPxW > MAX_TEXT_WIDTH_PX) MAX_TEXT_WIDTH_PX.toFloat() / rawPxW else 1f
+        val pxW = (rawPxW * scale).roundToInt().coerceAtLeast(48)
+        val pxH = (availHeightDp * density * scale).roundToInt().coerceAtLeast(24)
+
+        val bitmap = Bitmap.createBitmap(pxW, pxH, Bitmap.Config.ARGB_8888)
+        bitmap.density = (densityDpi * scale).roundToInt().coerceAtLeast(120)
+        val canvas = Canvas(bitmap)
+
+        val fontScale = context.resources.configuration.fontScale.coerceIn(0.8f, 1.3f)
+        val isCompact = (bucket == WidgetSizeBucket.TINY ||
+            bucket == WidgetSizeBucket.COMPACT_WIDE ||
+            bucket == WidgetSizeBucket.MINI_TALL)
+        val activeSp = if (isCompact) 11f else 13f
+        val dimSp = if (isCompact) 9.5f else 11.5f
+        val effDensity = density * fontScale * scale
+
+        val activeTypeface = if (widgetFont == WidgetFont.GOOGLE_SANS) {
+            getGoogleSansRegular(context)
+        } else {
+            Typeface.DEFAULT
+        }
+        val activePaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = Typeface.create(activeTypeface, Typeface.BOLD)
+            textSize = activeSp * effDensity * if (widgetFont == WidgetFont.GOOGLE_SANS) 0.91f else 1f
+            color = colors.textColor
+        }
+        val dimPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = activeTypeface
+            textSize = dimSp * effDensity * if (widgetFont == WidgetFont.GOOGLE_SANS) 0.91f else 1f
+            color = ColorUtils.setAlphaComponent(colors.subTextColor, 185)
+        }
+        val fadedPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = activeTypeface
+            textSize = dimSp * effDensity * if (widgetFont == WidgetFont.GOOGLE_SANS) 0.91f else 1f
+            color = ColorUtils.setAlphaComponent(colors.subTextColor, 120)
+        }
+
+        val centered = (bucket == WidgetSizeBucket.LARGE_TALL && displayMode == WidgetDisplayMode.SQUARE)
+        val alignment = if (centered) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
+
+        data class StyledLine(val text: String, val paint: TextPaint, val maxLines: Int)
+
+        val linesToDraw: List<StyledLine> = when (lyrics?.status) {
+            LyricsFetchStatus.FOUND_SYNCED -> {
+                val synced = lyrics.syncedLines
+                if (synced.isEmpty()) {
+                    listOf(StyledLine("No lyrics found", dimPaint, 1))
+                } else {
+                    val activeIdx = LyricsRepository.findActiveLineIndex(synced, positionMs)
+                    val list = ArrayList<StyledLine>()
+                    if (activeIdx < 0) {
+                        list.add(StyledLine("♪", dimPaint, 1))
+                        list.add(StyledLine(synced[0].text, dimPaint, 2))
+                    } else {
+                        if (!showProgress && !isCompact && activeIdx > 0) {
+                            list.add(StyledLine(synced[activeIdx - 1].text, fadedPaint, 1))
+                        }
+                        list.add(StyledLine(synced[activeIdx].text, activePaint, 2))
+                        if (activeIdx + 1 < synced.size) {
+                            list.add(StyledLine(synced[activeIdx + 1].text, dimPaint, if (showProgress) 1 else 2))
+                        }
+                    }
+                    list
+                }
+            }
+            LyricsFetchStatus.FOUND_PLAIN -> {
+                val plain = lyrics.plainLines
+                if (plain.isEmpty()) {
+                    listOf(StyledLine("No lyrics found", dimPaint, 1))
+                } else {
+                    val frac = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+                    val idx = (frac * (plain.size - 1)).roundToInt().coerceIn(0, plain.lastIndex)
+                    val list = ArrayList<StyledLine>()
+                    list.add(StyledLine(plain[idx], activePaint, 2))
+                    if (idx + 1 < plain.size) {
+                        list.add(StyledLine(plain[idx + 1], dimPaint, 1))
+                    }
+                    list
+                }
+            }
+            LyricsFetchStatus.NOT_FOUND -> listOf(StyledLine("No lyrics available", dimPaint, 1))
+            LyricsFetchStatus.LOADING,
+            null -> listOf(StyledLine("Loading lyrics…", dimPaint, 1))
+        }
+
+        val lineGap = 3f * density * scale
+        val layouts = ArrayList<StaticLayout>()
+        var totalH = 0f
+        for (entry in linesToDraw) {
+            val layout = StaticLayout.Builder.obtain(entry.text, 0, entry.text.length, entry.paint, pxW)
+                .setAlignment(alignment)
+                .setMaxLines(entry.maxLines)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .setIncludePad(false)
+                .build()
+            val candidateH = totalH + layout.height + if (layouts.isNotEmpty()) lineGap else 0f
+            if (candidateH <= pxH + 2f || layouts.isEmpty()) {
+                layouts.add(layout)
+                totalH = candidateH
+            } else {
+                break
+            }
+        }
+
+        var drawY = ((pxH - totalH) / 2f).coerceAtLeast(0f)
+        for (layout in layouts) {
+            canvas.save()
+            canvas.translate(0f, drawY)
+            layout.draw(canvas)
+            canvas.restore()
+            drawY += layout.height + lineGap
+        }
+
+        return bitmap
+    }
+
     private fun squareArtSizeDp(bucket: WidgetSizeBucket, widthDp: Float, heightDp: Float): Float {
         return when (bucket) {
             WidgetSizeBucket.TINY -> (heightDp - 14f).coerceIn(32f, 48f)
@@ -1265,7 +1553,7 @@ object WidgetRenderer {
         )
     }
 
-    private fun fastBoxBlur(source: Bitmap, radius: Int, passes: Int): Bitmap {
+    internal fun fastBoxBlur(source: Bitmap, radius: Int, passes: Int): Bitmap {
         val w = source.width
         val h = source.height
         val pixels = IntArray(w * h)
@@ -1464,7 +1752,7 @@ object WidgetRenderer {
         return output
     }
 
-    private fun centerCropBitmap(source: Bitmap, targetW: Int, targetH: Int): Bitmap {
+    internal fun centerCropBitmap(source: Bitmap, targetW: Int, targetH: Int): Bitmap {
         val srcW = source.width.coerceAtLeast(1)
         val srcH = source.height.coerceAtLeast(1)
         val targetAspect = targetW.toFloat() / targetH.toFloat()
@@ -1674,10 +1962,12 @@ object WidgetRenderer {
         fillColor: Int,
         dual: Boolean
     ) {
-        val strokeW = (2.4f * effDensity).coerceAtLeast(2.2f)
+        val strokeW = (if (dual) 2.3f else 2.1f) * effDensity.coerceAtLeast(0.8f)
         val pad = strokeW
         val usableW = (pxW - pad * 2f).coerceAtLeast(1f)
         val progressX = pad + usableW * clampedFraction
+        val thumbW = (2.8f * effDensity).coerceAtLeast(2.4f)
+        val thumbH = (10.4f * effDensity).coerceAtMost(pxH * 0.88f)
 
         if (progressX < pxW - pad) {
             val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1686,17 +1976,19 @@ object WidgetRenderer {
                 strokeWidth = strokeW * 0.9f
                 strokeCap = Paint.Cap.ROUND
             }
-            val startTrackX = (progressX + strokeW * 1.4f).coerceAtMost(pxW - pad)
+            val startTrackX = (progressX + thumbW * 1.4f).coerceAtMost(pxW - pad)
             if (startTrackX < pxW - pad) {
                 canvas.drawLine(startTrackX, centerY, pxW - pad, centerY, trackPaint)
             }
         }
 
         if (clampedFraction > 0.005f) {
-            val amplitude = (3.1f * effDensity * waveHeightScale).coerceAtMost(pxH * 0.42f)
-            val wavelength = (17f * effDensity * waveLengthScale).coerceAtLeast(6f * effDensity)
-            val taperWidth = 4.5f * effDensity
-            val step = max(1f, effDensity * 0.6f)
+            // Stock Android SquigglyProgress proportions: wide gentle wavelength & subtle amplitude
+            // with cosine ease-out taper right into the vertical pill scrubber.
+            val amplitude = ((if (dual) 2.8f else 2.0f) * effDensity * waveHeightScale).coerceAtMost(pxH * 0.36f)
+            val wavelength = ((if (dual) 22f else 26f) * effDensity * waveLengthScale).coerceAtLeast(8f * effDensity)
+            val taperWidth = (10f * effDensity).coerceAtMost((progressX - pad) * 0.45f)
+            val step = max(0.8f, effDensity * 0.45f)
 
             if (dual) {
                 val secondaryPath = Path()
@@ -1704,8 +1996,12 @@ object WidgetRenderer {
                 var started = false
                 while (x <= progressX) {
                     val distToEnd = progressX - x
-                    val taper = if (distToEnd < taperWidth) (distToEnd / taperWidth).coerceIn(0f, 1f) else 1f
-                    val angle = ((x - pad) / wavelength) * (2.0 * PI) - wavePhase + PI * 0.65
+                    val taper = if (taperWidth > 0f && distToEnd < taperWidth) {
+                        0.5f * (1f - cos(PI * (distToEnd / taperWidth)).toFloat())
+                    } else {
+                        1f
+                    }
+                    val angle = ((x - pad) / wavelength) * (2.0 * PI) + wavePhase + PI * 0.65
                     val y = centerY + (amplitude * 0.78f * taper * sin(angle)).toFloat()
                     if (!started) {
                         secondaryPath.moveTo(x, y)
@@ -1726,14 +2022,18 @@ object WidgetRenderer {
                 canvas.drawPath(secondaryPath, secondaryPaint)
             }
 
-            // +wavePhase scrolls crests smoothly right-to-left (natural media playhead motion)
+            // -wavePhase glides waves gently left-to-right like stock Android's SquigglyProgress
             val wavePath = Path()
             var x = pad
             var started = false
             while (x <= progressX) {
                 val distToEnd = progressX - x
-                val taper = if (distToEnd < taperWidth) (distToEnd / taperWidth).coerceIn(0f, 1f) else 1f
-                val angle = ((x - pad) / wavelength) * (2.0 * PI) + wavePhase
+                val taper = if (taperWidth > 0f && distToEnd < taperWidth) {
+                    0.5f * (1f - cos(PI * (distToEnd / taperWidth)).toFloat())
+                } else {
+                    1f
+                }
+                val angle = ((x - pad) / wavelength) * (2.0 * PI) - wavePhase
                 val y = centerY + (amplitude * taper * sin(angle)).toFloat()
                 if (!started) {
                     wavePath.moveTo(x, y)
@@ -1755,8 +2055,6 @@ object WidgetRenderer {
             canvas.drawPath(wavePath, wavePaint)
         }
 
-        val thumbW = (2.6f * effDensity).coerceAtLeast(2.2f)
-        val thumbH = (9.2f * effDensity).coerceAtMost(pxH * 0.92f)
         val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }
         val thumbRect = RectF(
             (progressX - thumbW / 2f).coerceAtLeast(0f),

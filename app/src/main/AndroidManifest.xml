@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
@@ -26,6 +27,10 @@
         <receiver android:name=".SpotifyWidgetProvider" android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.spotifywidgets.DIRECT_PLAY_PAUSE" />
+                <action android:name="com.example.spotifywidgets.DIRECT_NEXT" />
+                <action android:name="com.example.spotifywidgets.DIRECT_PREVIOUS" />
+                <action android:name="com.example.spotifywidgets.TOGGLE_LYRICS" />
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/spotify_widget_info" />
         </receiver>

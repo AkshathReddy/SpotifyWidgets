@@ -91,6 +91,15 @@
                 android:scaleType="fitCenter" />
         </LinearLayout>
 
+        <ImageView
+            android:id="@+id/lyrics_image"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:adjustViewBounds="true"
+            android:scaleType="fitStart"
+            android:visibility="gone" />
+
         <LinearLayout
             android:id="@+id/controls_container"
             android:layout_width="match_parent"

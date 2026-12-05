@@ -1,5 +1,6 @@
 package com.example.spotifywidgets
 
+import android.media.session.PlaybackState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -65,6 +66,7 @@ class WidgetRendererTest {
         val defaults = WidgetSettings()
         assertEquals(1.0f, defaults.buttonScale, 0.001f)
         assertEquals(1.0f, defaults.flowingGradientSpeed, 0.001f)
+        assertFalse(defaults.enableLyrics)
         assertEquals(25, defaults.tickRateFps)
         assertTrue(GradientStyle.FLOWING.isAnimated)
         assertFalse(GradientStyle.GLASSY_BLUR.isAnimated)
@@ -97,5 +99,68 @@ class WidgetRendererTest {
         assertTrue(ButtonStyle.entries.size >= 4)
         assertTrue(ProgressStyle.entries.size >= 5)
         assertEquals(2, WidgetFont.entries.size)
+    }
+
+    @Test
+    fun spotifyFiltering_andBufferingAnimationAndLastTrackPersistenceHelpers() {
+        assertTrue(SpotifySessionController.isSpotifyPackage("com.spotify.music"))
+        assertTrue(SpotifySessionController.isSpotifyPackage("com.spotify.lite"))
+        assertFalse(SpotifySessionController.isSpotifyPackage("com.android.chrome"))
+        assertFalse(SpotifySessionController.isSpotifyPackage("com.google.android.youtube"))
+        assertFalse(SpotifySessionController.isSpotifyPackage(null))
+
+        assertTrue(
+            SpotifySessionController.shouldAnimatePlayback(
+                state = PlaybackState.STATE_PLAYING,
+                lastPlayingElapsedMs = 0L,
+                nowElapsedMs = 10_000L
+            )
+        )
+        assertTrue(
+            SpotifySessionController.shouldAnimatePlayback(
+                state = PlaybackState.STATE_BUFFERING,
+                lastPlayingElapsedMs = 8_500L,
+                nowElapsedMs = 10_000L
+            )
+        )
+        assertFalse(
+            SpotifySessionController.shouldAnimatePlayback(
+                state = PlaybackState.STATE_BUFFERING,
+                lastPlayingElapsedMs = 5_000L,
+                nowElapsedMs = 10_000L
+            )
+        )
+        assertFalse(
+            SpotifySessionController.shouldAnimatePlayback(
+                state = PlaybackState.STATE_PAUSED,
+                lastPlayingElapsedMs = 9_900L,
+                nowElapsedMs = 10_000L
+            )
+        )
+
+        assertFalse(LastPlaybackState().hasRealTrack)
+        assertTrue(LastPlaybackState(title = "One Thing Right", artist = "Marshmello").hasRealTrack)
+    }
+
+    @Test
+    fun lyricsRepository_parsesSyncedLrcAndFindsActiveLine() {
+        val raw = """
+            [00:12.34] First verse line
+            [00:25.50][00:55.00] Repeated chorus line
+            [00:40.00] Second verse line
+        """.trimIndent()
+        val lines = LyricsRepository.parseLrc(raw)
+        assertEquals(4, lines.size)
+        assertEquals(12_340L, lines[0].timeMs)
+        assertEquals("First verse line", lines[0].text)
+        assertEquals(25_500L, lines[1].timeMs)
+        assertEquals("Repeated chorus line", lines[1].text)
+        assertEquals(40_000L, lines[2].timeMs)
+        assertEquals(55_000L, lines[3].timeMs)
+
+        assertEquals(-1, LyricsRepository.findActiveLineIndex(lines, 5_000L))
+        assertEquals(0, LyricsRepository.findActiveLineIndex(lines, 15_000L))
+        assertEquals(2, LyricsRepository.findActiveLineIndex(lines, 42_000L))
+        assertEquals(3, LyricsRepository.findActiveLineIndex(lines, 90_000L))
     }
 }
