@@ -247,6 +247,34 @@ enum class ButtonStyle(
     }
 }
 
+enum class LyricsControlsPosition(
+    val id: String,
+    val title: String,
+    val subtitle: String
+) {
+    TOP_RIGHT(
+        id = "top_right",
+        title = "Top Right (Next to Title)",
+        subtitle = "Playback controls beside the track title above the lyrics"
+    ),
+    TOP_LEFT(
+        id = "top_left",
+        title = "Top Left (Over Album Art)",
+        subtitle = "Playback controls overlaid at the top of the album cover"
+    ),
+    BOTTOM_LEFT(
+        id = "bottom_left",
+        title = "Bottom Left (Over Album Art)",
+        subtitle = "Playback controls overlaid at the bottom of the album cover"
+    );
+
+    companion object {
+        fun fromId(id: String?): LyricsControlsPosition {
+            return entries.firstOrNull { it.id == id } ?: TOP_LEFT
+        }
+    }
+}
+
 data class ProgressAnimConfig(
     val speed: Float = WidgetPrefs.DEFAULT_ANIMATION_SPEED,
     val heightScale: Float = WidgetPrefs.DEFAULT_WAVE_HEIGHT_SCALE,
@@ -258,6 +286,7 @@ data class WidgetSettings(
     val cornerRadiusDp: Float = WidgetPrefs.DEFAULT_CORNER_RADIUS_DP,
     val gradientStyle: GradientStyle = GradientStyle.DIAGONAL_CLASSIC,
     val flowingGradientSpeed: Float = WidgetPrefs.DEFAULT_FLOWING_GRADIENT_SPEED,
+    val flowingGradientTickRateFps: Int = WidgetPrefs.DEFAULT_FLOWING_GRADIENT_TICK_RATE_FPS,
     val showProgressBar: Boolean = false,
     val progressStyle: ProgressStyle = ProgressStyle.WAVY,
     val tickRateFps: Int = WidgetPrefs.DEFAULT_TICK_RATE_FPS,
@@ -267,10 +296,12 @@ data class WidgetSettings(
     val buttonStyle: ButtonStyle = ButtonStyle.SOLID,
     val buttonScale: Float = WidgetPrefs.DEFAULT_BUTTON_SCALE,
     val enableLyrics: Boolean = false,
+    val lyricsControlsPosition: LyricsControlsPosition = LyricsControlsPosition.TOP_LEFT,
     val wallpaperOffsetX: Float = WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_X,
     val wallpaperOffsetY: Float = WidgetPrefs.DEFAULT_WALLPAPER_OFFSET_Y,
     val wallpaperBlurStrength: Float = WidgetPrefs.DEFAULT_WALLPAPER_BLUR,
-    val wallpaperVersion: Long = 0L
+    val wallpaperVersion: Long = 0L,
+    val backgroundKeepAlive: Boolean = true
 ) {
     fun configFor(style: ProgressStyle = progressStyle): ProgressAnimConfig {
         return animConfigs[style] ?: ProgressAnimConfig()
@@ -286,6 +317,7 @@ object WidgetPrefs {
     private const val KEY_CORNER_RADIUS = "corner_radius_dp"
     private const val KEY_GRADIENT_STYLE = "gradient_style"
     private const val KEY_FLOWING_GRADIENT_SPEED = "flowing_gradient_speed"
+    private const val KEY_FLOWING_GRADIENT_TICK_RATE_FPS = "flowing_gradient_tick_rate_fps"
     private const val KEY_SHOW_PROGRESS = "show_progress_bar"
     private const val KEY_PROGRESS_STYLE = "progress_style"
     private const val KEY_TICK_RATE_FPS = "tick_rate_fps"
@@ -298,11 +330,13 @@ object WidgetPrefs {
     private const val KEY_BUTTON_STYLE = "button_style"
     private const val KEY_BUTTON_SCALE = "button_scale"
     private const val KEY_ENABLE_LYRICS = "enable_lyrics"
+    private const val KEY_LYRICS_CONTROLS_POS = "lyrics_controls_position"
     private const val KEY_SHOWING_LYRICS = "showing_lyrics"
     private const val KEY_WALLPAPER_OFFSET_X = "wallpaper_offset_x"
     private const val KEY_WALLPAPER_OFFSET_Y = "wallpaper_offset_y"
     private const val KEY_WALLPAPER_BLUR = "wallpaper_blur_strength"
     private const val KEY_WALLPAPER_VERSION = "wallpaper_version"
+    private const val KEY_BACKGROUND_KEEP_ALIVE = "background_keep_alive"
 
     const val DEFAULT_CORNER_RADIUS_DP = 21f
     const val MIN_CORNER_RADIUS_DP = 0f
@@ -313,6 +347,7 @@ object WidgetPrefs {
     const val MAX_BUTTON_SCALE = 1.15f
 
     const val DEFAULT_TICK_RATE_FPS = 25
+    const val DEFAULT_FLOWING_GRADIENT_TICK_RATE_FPS = 25
     const val MIN_TICK_RATE_FPS = 1
     const val MAX_TICK_RATE_FPS = 30
 
@@ -365,6 +400,10 @@ object WidgetPrefs {
             ),
             flowingGradientSpeed = p.getFloat(KEY_FLOWING_GRADIENT_SPEED, DEFAULT_FLOWING_GRADIENT_SPEED)
                 .coerceIn(MIN_FLOWING_GRADIENT_SPEED, MAX_FLOWING_GRADIENT_SPEED),
+            flowingGradientTickRateFps = p.getInt(
+                KEY_FLOWING_GRADIENT_TICK_RATE_FPS,
+                p.getInt(KEY_TICK_RATE_FPS, DEFAULT_FLOWING_GRADIENT_TICK_RATE_FPS)
+            ).coerceIn(MIN_TICK_RATE_FPS, MAX_TICK_RATE_FPS),
             showProgressBar = p.getBoolean(KEY_SHOW_PROGRESS, false),
             progressStyle = ProgressStyle.fromId(
                 p.getString(KEY_PROGRESS_STYLE, ProgressStyle.WAVY.id)
@@ -384,13 +423,17 @@ object WidgetPrefs {
             buttonScale = p.getFloat(KEY_BUTTON_SCALE, DEFAULT_BUTTON_SCALE)
                 .coerceIn(MIN_BUTTON_SCALE, MAX_BUTTON_SCALE),
             enableLyrics = p.getBoolean(KEY_ENABLE_LYRICS, false),
+            lyricsControlsPosition = LyricsControlsPosition.fromId(
+                p.getString(KEY_LYRICS_CONTROLS_POS, LyricsControlsPosition.TOP_LEFT.id)
+            ),
             wallpaperOffsetX = p.getFloat(KEY_WALLPAPER_OFFSET_X, DEFAULT_WALLPAPER_OFFSET_X)
                 .coerceIn(0f, 1f),
             wallpaperOffsetY = p.getFloat(KEY_WALLPAPER_OFFSET_Y, DEFAULT_WALLPAPER_OFFSET_Y)
                 .coerceIn(0f, 1f),
             wallpaperBlurStrength = p.getFloat(KEY_WALLPAPER_BLUR, DEFAULT_WALLPAPER_BLUR)
                 .coerceIn(MIN_WALLPAPER_BLUR, MAX_WALLPAPER_BLUR),
-            wallpaperVersion = p.getLong(KEY_WALLPAPER_VERSION, 0L)
+            wallpaperVersion = p.getLong(KEY_WALLPAPER_VERSION, 0L),
+            backgroundKeepAlive = p.getBoolean(KEY_BACKGROUND_KEEP_ALIVE, true)
         )
     }
 
@@ -402,6 +445,10 @@ object WidgetPrefs {
                 KEY_FLOWING_GRADIENT_SPEED,
                 settings.flowingGradientSpeed.coerceIn(MIN_FLOWING_GRADIENT_SPEED, MAX_FLOWING_GRADIENT_SPEED)
             )
+            .putInt(
+                KEY_FLOWING_GRADIENT_TICK_RATE_FPS,
+                settings.flowingGradientTickRateFps.coerceIn(MIN_TICK_RATE_FPS, MAX_TICK_RATE_FPS)
+            )
             .putBoolean(KEY_SHOW_PROGRESS, settings.showProgressBar)
             .putString(KEY_PROGRESS_STYLE, settings.progressStyle.id)
             .putInt(KEY_TICK_RATE_FPS, settings.tickRateFps.coerceIn(MIN_TICK_RATE_FPS, MAX_TICK_RATE_FPS))
@@ -410,10 +457,12 @@ object WidgetPrefs {
             .putString(KEY_BUTTON_STYLE, settings.buttonStyle.id)
             .putFloat(KEY_BUTTON_SCALE, settings.buttonScale.coerceIn(MIN_BUTTON_SCALE, MAX_BUTTON_SCALE))
             .putBoolean(KEY_ENABLE_LYRICS, settings.enableLyrics)
+            .putString(KEY_LYRICS_CONTROLS_POS, settings.lyricsControlsPosition.id)
             .putFloat(KEY_WALLPAPER_OFFSET_X, settings.wallpaperOffsetX.coerceIn(0f, 1f))
             .putFloat(KEY_WALLPAPER_OFFSET_Y, settings.wallpaperOffsetY.coerceIn(0f, 1f))
             .putFloat(KEY_WALLPAPER_BLUR, settings.wallpaperBlurStrength.coerceIn(MIN_WALLPAPER_BLUR, MAX_WALLPAPER_BLUR))
             .putLong(KEY_WALLPAPER_VERSION, settings.wallpaperVersion)
+            .putBoolean(KEY_BACKGROUND_KEEP_ALIVE, settings.backgroundKeepAlive)
 
         ProgressStyle.entries.forEach { style ->
             val cfg = settings.configFor(style)

@@ -1,12 +1,16 @@
 package com.example.spotifywidgets
 
 import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -22,6 +26,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
 import kotlin.math.PI
 import kotlin.math.max
 
@@ -37,6 +42,9 @@ class SpotifyNotificationService : NotificationListenerService() {
         private const val WAVY_RAD_PER_SEC = 2.2f
         private const val BASE_RAD_PER_SEC = 4.5f
         private const val BG_FLOW_RAD_PER_SEC = 1.15f
+        private const val SESSION_AUDIT_INTERVAL_MS = 3500L
+        private const val KEEP_ALIVE_CHANNEL_ID = "spotify_widget_keep_alive"
+        private const val KEEP_ALIVE_NOTIFICATION_ID = 4107
     }
 
     private var mediaController: MediaController? = null
@@ -45,10 +53,14 @@ class SpotifyNotificationService : NotificationListenerService() {
     private var lastTitle: String = LastPlaybackStore.DEFAULT_TITLE
     private var lastArtist: String = LastPlaybackStore.DEFAULT_ARTIST
     private var lastAlbumArt: Bitmap? = null
+    private var lastAlbumArtSig: Long = 0L
     private var lastMediaId: String? = null
     private var lastDurationMs: Long = 0L
     private var lastPositionMs: Long = 0L
+    private var lastMetadataArtSig: Long = 0L
+    private var lastMetadataArtTrack: String? = null
     private var lastNotificationArtTrack: String? = null
+    private var lastNotificationArtSig: Long = 0L
     private var lastRenderedSecond: Long = -1L
     private var lastRenderedTrackKey: String? = null
     private var lastRenderedPlaying: Boolean = false
@@ -57,6 +69,9 @@ class SpotifyNotificationService : NotificationListenerService() {
     private var lastPlayingElapsedMs: Long = 0L
     private var lastTickElapsed: Long = 0L
     private var lastBgTickElapsed: Long = 0L
+    private var lastLyricsTickElapsed: Long = 0L
+    private var lastSessionAuditElapsed: Long = 0L
+    private var isForegroundKeepAliveActive: Boolean = false
     private var wavePhase: Float = 0f
     private var bgPhase: Float = 0f
     private var lastColors: WidgetColors = WidgetColors(
@@ -82,16 +97,33 @@ class SpotifyNotificationService : NotificationListenerService() {
         return isScreenInteractive
     }
 
-    private fun computeTickIntervalMs(settings: WidgetSettings, showingLyrics: Boolean): Long {
-        val isAnimated = (settings.showProgressBar && settings.progressStyle.isAnimated) ||
-            settings.gradientStyle.isAnimated
-        return when {
-            isAnimated ->
-                (1000L / settings.tickRateFps.coerceIn(WidgetPrefs.MIN_TICK_RATE_FPS, WidgetPrefs.MAX_TICK_RATE_FPS))
-                    .coerceAtLeast(33L)
-            showingLyrics -> LYRICS_TICK_MS
-            else -> STRAIGHT_TICK_MS
+    private fun intervalForFps(fps: Int): Long {
+        return (1000L / fps.coerceIn(WidgetPrefs.MIN_TICK_RATE_FPS, WidgetPrefs.MAX_TICK_RATE_FPS))
+            .coerceAtLeast(33L)
+    }
+
+    private fun computeProgressIntervalMs(settings: WidgetSettings): Long {
+        if (!settings.showProgressBar) return Long.MAX_VALUE
+        return if (settings.progressStyle.isAnimated) {
+            intervalForFps(settings.tickRateFps)
+        } else {
+            STRAIGHT_TICK_MS
         }
+    }
+
+    private fun computeBgIntervalMs(settings: WidgetSettings): Long {
+        return if (settings.gradientStyle.isAnimated) {
+            intervalForFps(settings.flowingGradientTickRateFps)
+        } else {
+            Long.MAX_VALUE
+        }
+    }
+
+    private fun computeBaseTickIntervalMs(settings: WidgetSettings, showingLyrics: Boolean): Long {
+        val progressMs = computeProgressIntervalMs(settings)
+        val bgMs = computeBgIntervalMs(settings)
+        val lyricsMs = if (showingLyrics) LYRICS_TICK_MS else Long.MAX_VALUE
+        return minOf(progressMs, bgMs, lyricsMs).coerceAtMost(STRAIGHT_TICK_MS)
     }
 
     private fun computeLyricStepKey(lyrics: TrackLyrics?, positionMs: Long, durationMs: Long): String {
@@ -108,18 +140,67 @@ class SpotifyNotificationService : NotificationListenerService() {
         }
     }
 
+    private val artCatchupRunnable = Runnable {
+        if (!refreshInteractiveState()) return@Runnable
+        val live = SpotifySessionController.findActiveSpotifyController(this)
+        if (live != null && mediaController?.sessionToken != live.sessionToken) {
+            attachController(live)
+            return@Runnable
+        }
+        val currentTitle = "$lastTitle|$lastArtist"
+        if (lastMetadataArtTrack != currentTitle || lastAlbumArtSig == 0L) {
+            extractArtFromActiveNotificationsForCurrentTrack()
+            updateWidgetFromSession()
+        }
+    }
+
+    private fun scheduleArtCatchupIfMissing(trackId: String) {
+        progressHandler.removeCallbacks(artCatchupRunnable)
+        if (lastMetadataArtTrack != trackId || lastAlbumArtSig == 0L) {
+            progressHandler.postDelayed(artCatchupRunnable, 450L)
+            progressHandler.postDelayed(artCatchupRunnable, 1400L)
+        }
+    }
+
     private val progressRunnable = object : Runnable {
         override fun run() {
             if (!isTickerActive) return
             if (!refreshInteractiveState()) {
                 isTickerActive = false
+                syncForegroundKeepAlive(false)
                 return
             }
 
+            val nowElapsed = SystemClock.elapsedRealtime()
             val settings = WidgetPrefs.load(this@SpotifyNotificationService)
             val showingLyrics = settings.enableLyrics && WidgetPrefs.isShowingLyrics(this@SpotifyNotificationService)
+
+            // Periodically verify our attached Spotify session & metadata haven't silently swapped
+            // or updated artwork without firing a Binder callback.
+            if (mediaController == null || (nowElapsed - lastSessionAuditElapsed) >= SESSION_AUDIT_INTERVAL_MS) {
+                lastSessionAuditElapsed = nowElapsed
+                val live = SpotifySessionController.findActiveSpotifyController(this@SpotifyNotificationService)
+                if (live != null && live.sessionToken != mediaController?.sessionToken) {
+                    attachController(live)
+                    return
+                }
+                val liveMeta = (live ?: mediaController)?.metadata
+                if (liveMeta != null) {
+                    val mTitle = liveMeta.getString(MediaMetadata.METADATA_KEY_TITLE)
+                    val mArtist = liveMeta.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                    val mArt = extractArtFromMetadata(liveMeta)
+                    val mArtSig = SpotifySessionController.computeArtSignature(mArt)
+                    if ((!mTitle.isNullOrBlank() && mTitle != lastTitle) ||
+                        (!mArtist.isNullOrBlank() && mArtist != lastArtist) ||
+                        (mArtSig != 0L && mArtSig != lastAlbumArtSig)
+                    ) {
+                        updateWidgetFromSession()
+                        return
+                    }
+                }
+            }
+
             val playbackState = mediaController?.playbackState
-            val nowElapsed = SystemClock.elapsedRealtime()
             if (playbackState?.state == PlaybackState.STATE_PLAYING) {
                 lastPlayingElapsedMs = nowElapsed
             }
@@ -132,6 +213,7 @@ class SpotifyNotificationService : NotificationListenerService() {
             val needsTick = settings.showProgressBar || settings.gradientStyle.isAnimated || showingLyrics
             if (!needsTick || !shouldAnimate) {
                 isTickerActive = false
+                syncForegroundKeepAlive(false)
                 if (!shouldAnimate && lastRenderedPlaying) {
                     // Transitioned out of playing cleanly; update Play/Pause icon once
                     updateWidgetFromSession()
@@ -139,29 +221,44 @@ class SpotifyNotificationService : NotificationListenerService() {
                 return
             }
 
-            val tickInterval = computeTickIntervalMs(settings, showingLyrics)
-            val dtSec = if (lastTickElapsed > 0L) {
-                ((nowElapsed - lastTickElapsed) / 1000f).coerceIn(0.005f, 0.25f)
-            } else {
-                tickInterval / 1000f
-            }
-            lastTickElapsed = nowElapsed
+            val progressIntervalMs = computeProgressIntervalMs(settings)
+            val bgIntervalMs = computeBgIntervalMs(settings)
+            val lyricsIntervalMs = if (showingLyrics) LYRICS_TICK_MS else Long.MAX_VALUE
+            val baseIntervalMs = computeBaseTickIntervalMs(settings, showingLyrics)
+            val jitterToleranceMs = 4L
+
+            val doProgress = settings.showProgressBar &&
+                (lastTickElapsed <= 0L || (nowElapsed - lastTickElapsed + jitterToleranceMs) >= progressIntervalMs)
+            val doBg = settings.gradientStyle.isAnimated &&
+                (lastBgTickElapsed <= 0L || (nowElapsed - lastBgTickElapsed + jitterToleranceMs) >= bgIntervalMs)
+            val doLyricsCheck = showingLyrics &&
+                (lastLyricsTickElapsed <= 0L || (nowElapsed - lastLyricsTickElapsed + jitterToleranceMs) >= lyricsIntervalMs)
 
             val appWidgetManager = AppWidgetManager.getInstance(this@SpotifyNotificationService)
             val componentName = ComponentName(this@SpotifyNotificationService, SpotifyWidgetProvider::class.java)
             val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
             if (appWidgetIds.isEmpty()) {
                 isTickerActive = false
+                syncForegroundKeepAlive(false)
                 return
             }
 
             var positionMs = lastPositionMs
             var updateTimestamps = false
-            if (settings.showProgressBar || showingLyrics) {
+            if (doProgress || doLyricsCheck) {
                 positionMs = computeCurrentPositionMs(playbackState, lastDurationMs)
                 lastPositionMs = positionMs
             }
-            if (settings.showProgressBar) {
+
+            if (doProgress) {
+                val maxDtSec = (progressIntervalMs / 1000f * 2.5f).coerceAtLeast(0.5f)
+                val dtSec = if (lastTickElapsed > 0L) {
+                    ((nowElapsed - lastTickElapsed) / 1000f).coerceIn(0.005f, maxDtSec)
+                } else {
+                    progressIntervalMs / 1000f
+                }
+                lastTickElapsed = nowElapsed
+
                 if (settings.progressStyle.isAnimated) {
                     val speed = settings.configFor(settings.progressStyle).speed
                     val baseRate = if (settings.progressStyle == ProgressStyle.WAVY) {
@@ -180,7 +277,8 @@ class SpotifyNotificationService : NotificationListenerService() {
 
             var cachedLyrics: TrackLyrics? = null
             var updateLyrics = false
-            if (showingLyrics) {
+            if (doLyricsCheck) {
+                lastLyricsTickElapsed = nowElapsed
                 cachedLyrics = LyricsRepository.getCached(lastTitle, lastArtist)
                 val stepKey = computeLyricStepKey(cachedLyrics, positionMs, lastDurationMs)
                 if (stepKey != lastRenderedLyricStepKey) {
@@ -189,45 +287,57 @@ class SpotifyNotificationService : NotificationListenerService() {
                 }
             }
 
-            val updateBackground = settings.gradientStyle.isAnimated
-            if (updateBackground) {
+            if (doBg) {
+                val maxBgDtSec = (bgIntervalMs / 1000f * 2.5f).coerceAtLeast(0.5f)
                 val bgDtSec = if (lastBgTickElapsed > 0L) {
-                    ((nowElapsed - lastBgTickElapsed) / 1000f).coerceIn(0.005f, 0.25f)
+                    ((nowElapsed - lastBgTickElapsed) / 1000f).coerceIn(0.005f, maxBgDtSec)
                 } else {
-                    tickInterval / 1000f
+                    bgIntervalMs / 1000f
                 }
                 lastBgTickElapsed = nowElapsed
                 bgPhase = (bgPhase + BG_FLOW_RAD_PER_SEC * settings.flowingGradientSpeed * bgDtSec) %
                     (2f * PI.toFloat())
             }
 
-            for (appWidgetId in appWidgetIds) {
-                try {
-                    WidgetRenderer.updateTickOnly(
-                        context = this@SpotifyNotificationService,
-                        appWidgetManager = appWidgetManager,
-                        appWidgetId = appWidgetId,
-                        positionMs = positionMs,
-                        durationMs = lastDurationMs,
-                        wavePhase = wavePhase,
-                        bgPhase = bgPhase,
-                        colors = lastColors,
-                        albumArt = lastAlbumArt,
-                        settings = settings,
-                        updateProgress = settings.showProgressBar,
-                        updateBackground = updateBackground,
-                        updateTimestamps = updateTimestamps,
-                        updateLyrics = updateLyrics,
-                        title = lastTitle,
-                        artist = lastArtist,
-                        lyrics = cachedLyrics
-                    )
-                } catch (_: Exception) {
+            if (doProgress || doBg || updateLyrics) {
+                for (appWidgetId in appWidgetIds) {
+                    try {
+                        WidgetRenderer.updateTickOnly(
+                            context = this@SpotifyNotificationService,
+                            appWidgetManager = appWidgetManager,
+                            appWidgetId = appWidgetId,
+                            positionMs = positionMs,
+                            durationMs = lastDurationMs,
+                            wavePhase = wavePhase,
+                            bgPhase = bgPhase,
+                            colors = lastColors,
+                            albumArt = lastAlbumArt,
+                            settings = settings,
+                            updateProgress = doProgress,
+                            updateBackground = doBg,
+                            updateTimestamps = updateTimestamps,
+                            updateLyrics = updateLyrics,
+                            title = lastTitle,
+                            artist = lastArtist,
+                            lyrics = cachedLyrics
+                        )
+                    } catch (_: Exception) {
+                    }
                 }
             }
 
-            val renderCostMs = (SystemClock.elapsedRealtime() - nowElapsed).coerceAtLeast(0L)
-            val nextDelay = (tickInterval - renderCostMs).coerceIn(10L, tickInterval)
+            val nowAfter = SystemClock.elapsedRealtime()
+            var nextDueInMs = Long.MAX_VALUE
+            if (settings.showProgressBar) {
+                nextDueInMs = minOf(nextDueInMs, (lastTickElapsed + progressIntervalMs) - nowAfter)
+            }
+            if (settings.gradientStyle.isAnimated) {
+                nextDueInMs = minOf(nextDueInMs, (lastBgTickElapsed + bgIntervalMs) - nowAfter)
+            }
+            if (showingLyrics) {
+                nextDueInMs = minOf(nextDueInMs, (lastLyricsTickElapsed + lyricsIntervalMs) - nowAfter)
+            }
+            val nextDelay = nextDueInMs.coerceIn(10L, baseIntervalMs)
             progressHandler.postDelayed(this, nextDelay)
         }
     }
@@ -263,13 +373,13 @@ class SpotifyNotificationService : NotificationListenerService() {
                 }
                 WidgetPrefs.ACTION_SETTINGS_UPDATED,
                 WidgetPrefs.ACTION_REFRESH_WIDGET -> {
-                    if (mediaController == null) {
-                        findActiveMediaSession()
-                    }
+                    findActiveMediaSession()
                     updateWidgetFromSession(forceFullRender = true)
                 }
-                Intent.ACTION_SCREEN_ON -> {
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
                     isScreenInteractive = true
+                    findActiveMediaSession()
                     updateWidgetFromSession()
                 }
                 Intent.ACTION_SCREEN_OFF -> {
@@ -292,6 +402,7 @@ class SpotifyNotificationService : NotificationListenerService() {
         lastDurationMs = restored.durationMs
         lastPositionMs = restored.positionMs
         lastAlbumArt = restored.albumArt
+        lastAlbumArtSig = SpotifySessionController.computeArtSignature(restored.albumArt)
 
         val filter = IntentFilter().apply {
             addAction(SpotifySessionController.ACTION_DIRECT_PLAY_PAUSE)
@@ -300,6 +411,7 @@ class SpotifyNotificationService : NotificationListenerService() {
             addAction(WidgetPrefs.ACTION_SETTINGS_UPDATED)
             addAction(WidgetPrefs.ACTION_REFRESH_WIDGET)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_SCREEN_OFF)
         }
         if (Build.VERSION.SDK_INT >= 33) {
@@ -325,6 +437,8 @@ class SpotifyNotificationService : NotificationListenerService() {
         super.onDestroy()
         isServiceRunning = false
         stopProgressTicker()
+        progressHandler.removeCallbacks(artCatchupRunnable)
+        syncForegroundKeepAlive(false)
         LastPlaybackStore.save(
             context = this,
             title = lastTitle,
@@ -409,10 +523,17 @@ class SpotifyNotificationService : NotificationListenerService() {
         }
     }
 
-    private fun extractArtFromNotification(sbn: StatusBarNotification) {
-        try {
-            val largeIcon = sbn.notification.getLargeIcon() ?: return
-            val drawable = largeIcon.loadDrawable(this) ?: return
+    private fun extractArtFromMetadata(metadata: MediaMetadata?): Bitmap? {
+        if (metadata == null) return null
+        return metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+    }
+
+    private fun decodeArtFromNotification(sbn: StatusBarNotification): Bitmap? {
+        return try {
+            val largeIcon = sbn.notification.getLargeIcon() ?: return null
+            val drawable = largeIcon.loadDrawable(this) ?: return null
             val bitmap = Bitmap.createBitmap(
                 max(1, drawable.intrinsicWidth),
                 max(1, drawable.intrinsicHeight),
@@ -421,7 +542,36 @@ class SpotifyNotificationService : NotificationListenerService() {
             val canvas = Canvas(bitmap)
             drawable.setBounds(0, 0, canvas.width, canvas.height)
             drawable.draw(canvas)
-            lastAlbumArt = bitmap
+            bitmap
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractArtFromActiveNotificationsForCurrentTrack() {
+        try {
+            val notifications = activeNotifications ?: return
+            for (sbn in notifications) {
+                if (!SpotifySessionController.isSpotifyPackage(sbn.packageName)) continue
+                val extraTitle = sbn.notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+                if (!extraTitle.isNullOrBlank() && lastTitle != LastPlaybackStore.DEFAULT_TITLE &&
+                    !extraTitle.equals(lastTitle, ignoreCase = true)
+                ) {
+                    continue
+                }
+                val bmp = decodeArtFromNotification(sbn) ?: continue
+                val sig = SpotifySessionController.computeArtSignature(bmp)
+                if (sig != 0L && sig != lastAlbumArtSig) {
+                    lastAlbumArt = bmp
+                    lastAlbumArtSig = sig
+                    lastNotificationArtSig = sig
+                    if (!extraTitle.isNullOrBlank()) {
+                        val extraText = sbn.notification.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                        lastNotificationArtTrack = "$extraTitle|${extraText ?: ""}"
+                    }
+                    return
+                }
+            }
         } catch (_: Exception) {
         }
     }
@@ -432,7 +582,14 @@ class SpotifyNotificationService : NotificationListenerService() {
             if (notifications != null) {
                 for (sbn in notifications) {
                     if (SpotifySessionController.isSpotifyPackage(sbn.packageName)) {
-                        extractArtFromNotification(sbn)
+                        val bmp = decodeArtFromNotification(sbn)
+                        if (bmp != null) {
+                            val sig = SpotifySessionController.computeArtSignature(bmp)
+                            if (sig != 0L && lastAlbumArtSig == 0L) {
+                                lastAlbumArt = bmp
+                                lastAlbumArtSig = sig
+                            }
+                        }
                         val token = getMediaToken(sbn)
                         if (token != null) {
                             attachToken(token)
@@ -490,20 +647,34 @@ class SpotifyNotificationService : NotificationListenerService() {
         val tokenChanged = token != null && mediaController?.sessionToken != token
         val trackChanged = !extraTitle.isNullOrBlank() &&
             (extraTitle != lastTitle || (!extraText.isNullOrBlank() && extraText != lastArtist))
-        val artMissingForTrack = notifTrackKey != null && notifTrackKey != lastNotificationArtTrack
 
-        if (tokenChanged || trackChanged || artMissingForTrack || lastAlbumArt == null) {
-            extractArtFromNotification(sbn)
-            if (notifTrackKey != null && lastAlbumArt != null) {
-                lastNotificationArtTrack = notifTrackKey
-            }
-            if (token != null) {
-                if (tokenChanged) {
-                    attachToken(token)
-                } else if (trackChanged || artMissingForTrack) {
-                    updateWidgetFromSession()
-                }
-            } else if (trackChanged || artMissingForTrack) {
+        val candidateArt = decodeArtFromNotification(sbn)
+        val candidateSig = SpotifySessionController.computeArtSignature(candidateArt)
+        val newNotifIconArrived = candidateSig != 0L && candidateSig != lastNotificationArtSig
+        val metadataAlreadyHasArtForTrack = notifTrackKey != null &&
+            notifTrackKey == lastMetadataArtTrack &&
+            lastMetadataArtSig != 0L
+        val shouldApplyNotifArt = candidateArt != null && candidateSig != 0L &&
+            (newNotifIconArrived || trackChanged || lastAlbumArtSig == 0L) &&
+            (!metadataAlreadyHasArtForTrack || lastAlbumArtSig == 0L)
+
+        var artChanged = false
+        if (shouldApplyNotifArt && candidateSig != lastAlbumArtSig) {
+            lastAlbumArt = candidateArt
+            lastAlbumArtSig = candidateSig
+            artChanged = true
+        }
+        if (candidateSig != 0L) {
+            lastNotificationArtSig = candidateSig
+        }
+        if (notifTrackKey != null && candidateArt != null) {
+            lastNotificationArtTrack = notifTrackKey
+        }
+
+        if (tokenChanged || trackChanged || artChanged || lastAlbumArt == null) {
+            if (token != null && tokenChanged) {
+                attachToken(token)
+            } else {
                 updateWidgetFromSession()
             }
         }
@@ -546,20 +717,94 @@ class SpotifyNotificationService : NotificationListenerService() {
         return if (durationMs > 0L) total.coerceIn(0L, durationMs) else total
     }
 
+    private fun syncForegroundKeepAlive(shouldKeepAlive: Boolean) {
+        if (shouldKeepAlive == isForegroundKeepAliveActive) return
+        if (shouldKeepAlive) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    if (nm != null && nm.getNotificationChannel(KEEP_ALIVE_CHANNEL_ID) == null) {
+                        val channel = NotificationChannel(
+                            KEEP_ALIVE_CHANNEL_ID,
+                            "Widget Animation Keep-Alive",
+                            NotificationManager.IMPORTANCE_MIN
+                        ).apply {
+                            description = "Keeps widget progress and gradient animations active while Spotify plays"
+                            setShowBadge(false)
+                            setSound(null, null)
+                            enableLights(false)
+                            enableVibration(false)
+                        }
+                        nm.createNotificationChannel(channel)
+                    }
+                }
+                val openAppIntent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                val contentIntent = PendingIntent.getActivity(
+                    this,
+                    12,
+                    openAppIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notification = NotificationCompat.Builder(this, KEEP_ALIVE_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle("Spotify Widgets active")
+                    .setContentText("Syncing live widget animations & artwork")
+                    .setPriority(NotificationCompat.PRIORITY_MIN)
+                    .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                    .setOngoing(true)
+                    .setSilent(true)
+                    .setContentIntent(contentIntent)
+                    .build()
+
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(
+                        KEEP_ALIVE_NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                } else {
+                    startForeground(KEEP_ALIVE_NOTIFICATION_ID, notification)
+                }
+                isForegroundKeepAliveActive = true
+            } catch (_: Exception) {
+                isForegroundKeepAliveActive = false
+            }
+        } else {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
+            } catch (_: Exception) {
+            }
+            isForegroundKeepAliveActive = false
+        }
+    }
+
     private fun syncProgressTicker(
         shouldAnimate: Boolean,
         settings: WidgetSettings,
         hasWidgets: Boolean,
-        showingLyrics: Boolean
+        showingLyrics: Boolean,
+        rescheduleIfActive: Boolean = false
     ) {
         val needsTick = settings.showProgressBar || settings.gradientStyle.isAnimated || showingLyrics
         val interactive = refreshInteractiveState()
-        if (needsTick && shouldAnimate && interactive && hasWidgets) {
-            if (!isTickerActive) {
-                val tickInterval = computeTickIntervalMs(settings, showingLyrics)
+        val activeTick = needsTick && shouldAnimate && interactive && hasWidgets
+        syncForegroundKeepAlive(activeTick && settings.backgroundKeepAlive)
+
+        if (activeTick) {
+            if (!isTickerActive || rescheduleIfActive) {
+                val tickInterval = computeBaseTickIntervalMs(settings, showingLyrics)
                 val now = SystemClock.elapsedRealtime()
                 lastTickElapsed = now
                 lastBgTickElapsed = now
+                lastLyricsTickElapsed = now
+                lastSessionAuditElapsed = now
                 progressHandler.removeCallbacks(progressRunnable)
                 isTickerActive = true
                 progressHandler.postDelayed(progressRunnable, tickInterval)
@@ -572,11 +817,16 @@ class SpotifyNotificationService : NotificationListenerService() {
     private fun stopProgressTicker() {
         isTickerActive = false
         progressHandler.removeCallbacks(progressRunnable)
+        syncForegroundKeepAlive(false)
     }
 
     private fun updateWidgetFromSession(forceFullRender: Boolean = false) {
         val controller = mediaController?.takeIf {
             SpotifySessionController.isSpotifyPackage(it.packageName)
+        } ?: SpotifySessionController.findActiveSpotifyController(this)?.also {
+            mediaController?.unregisterCallback(callback)
+            mediaController = it
+            it.registerCallback(callback)
         }
         val metadata = controller?.metadata
         val playbackState = controller?.playbackState
@@ -585,15 +835,34 @@ class SpotifyNotificationService : NotificationListenerService() {
         if (metadata != null) {
             val newTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
             val newArtist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
-            val newArt = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            val newArt = extractArtFromMetadata(metadata)
             val newMediaId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
             val newDuration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
 
+            val trackMetaChanged = (!newTitle.isNullOrBlank() && newTitle != lastTitle) ||
+                (!newArtist.isNullOrBlank() && newArtist != lastArtist)
+
             if (!newTitle.isNullOrBlank()) lastTitle = newTitle
             if (!newArtist.isNullOrBlank()) lastArtist = newArtist
-            if (newArt != null) lastAlbumArt = newArt
             if (!newMediaId.isNullOrBlank()) lastMediaId = newMediaId
             if (newDuration > 0L) lastDurationMs = newDuration
+
+            val currentTrackId = "$lastTitle|$lastArtist"
+            if (newArt != null) {
+                val sig = SpotifySessionController.computeArtSignature(newArt)
+                if (sig != 0L) {
+                    lastAlbumArt = newArt
+                    lastAlbumArtSig = sig
+                    lastMetadataArtSig = sig
+                    lastMetadataArtTrack = currentTrackId
+                    progressHandler.removeCallbacks(artCatchupRunnable)
+                }
+            } else if (trackMetaChanged) {
+                lastMetadataArtSig = 0L
+                lastMetadataArtTrack = null
+                extractArtFromActiveNotificationsForCurrentTrack()
+                scheduleArtCatchupIfMissing(currentTrackId)
+            }
         }
 
         if (playbackState?.state == PlaybackState.STATE_PLAYING) {
@@ -638,7 +907,7 @@ class SpotifyNotificationService : NotificationListenerService() {
         }
         val lyricStepKey = if (showingLyrics) computeLyricStepKey(cachedLyrics, positionMs, lastDurationMs) else null
 
-        val trackKey = "$lastTitle|$lastArtist|$lastDurationMs|${lastAlbumArt?.width ?: 0}"
+        val trackKey = "$lastTitle|$lastArtist|$lastDurationMs|$lastAlbumArtSig"
         val stateChanged = forceFullRender ||
             (trackKey != lastRenderedTrackKey) ||
             (shouldAnimate != lastRenderedPlaying) ||
@@ -674,6 +943,12 @@ class SpotifyNotificationService : NotificationListenerService() {
             }
         }
 
-        syncProgressTicker(shouldAnimate, settings, appWidgetIds.isNotEmpty(), showingLyrics)
+        syncProgressTicker(
+            shouldAnimate = shouldAnimate,
+            settings = settings,
+            hasWidgets = appWidgetIds.isNotEmpty(),
+            showingLyrics = showingLyrics,
+            rescheduleIfActive = forceFullRender
+        )
     }
 }

@@ -4,7 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioManager
+import android.graphics.Bitmap
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
@@ -21,7 +21,10 @@ object SpotifySessionController {
 
     private const val SPOTIFY_MAIN_PACKAGE = "com.spotify.music"
     private const val SPOTIFY_LITE_PACKAGE = "com.spotify.lite"
-    private const val SPOTIFY_MEDIA_BUTTON_RECEIVER = "com.spotify.music.internal.receiver.MediaButtonReceiver"
+    private val KNOWN_SPOTIFY_MEDIA_BUTTON_RECEIVERS = listOf(
+        "com.spotify.mediasession.mediasession.receiver.MediaButtonReceiver",
+        "com.spotify.music.internal.receiver.MediaButtonReceiver"
+    )
 
     val SPOTIFY_PACKAGES: Set<String> = setOf(SPOTIFY_MAIN_PACKAGE, SPOTIFY_LITE_PACKAGE)
 
@@ -37,7 +40,7 @@ object SpotifySessionController {
         state: Int?,
         lastPlayingElapsedMs: Long,
         nowElapsedMs: Long,
-        bufferingGraceMs: Long = 2500L
+        bufferingGraceMs: Long = 12000L
     ): Boolean {
         return when (state) {
             PlaybackState.STATE_PLAYING -> true
@@ -45,6 +48,26 @@ object SpotifySessionController {
                 lastPlayingElapsedMs > 0L && (nowElapsedMs - lastPlayingElapsedMs) in 0L..bufferingGraceMs
             else -> false
         }
+    }
+
+    /**
+     * Computes a fast content signature across dimensions and a 5x5 pixel sample grid
+     * so track artwork changes with identical dimensions (e.g. 640x640 -> 640x640)
+     * are still detected reliably.
+     */
+    fun computeArtSignature(bitmap: Bitmap?): Long {
+        if (bitmap == null || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return 0L
+        val w = bitmap.width
+        val h = bitmap.height
+        var hash = (w.toLong() shl 16) xor h.toLong()
+        for (ry in 0 until 5) {
+            val y = ((ry + 0.5f) * h / 5f).toInt().coerceIn(0, h - 1)
+            for (rx in 0 until 5) {
+                val x = ((rx + 0.5f) * w / 5f).toInt().coerceIn(0, w - 1)
+                hash = hash * 31L + bitmap.getPixel(x, y).toLong()
+            }
+        }
+        return if (hash == 0L) 1L else hash
     }
 
     fun requestServiceRebindIfNeeded(context: Context) {
@@ -84,17 +107,25 @@ object SpotifySessionController {
         existingController: MediaController? = null
     ): Boolean {
         requestServiceRebindIfNeeded(context)
-        val controller = existingController?.takeIf { isSpotifyPackage(it.packageName) }
-            ?: findActiveSpotifyController(context)
+        val controller = findActiveSpotifyController(context)
+            ?: existingController?.takeIf { isSpotifyPackage(it.packageName) }
 
         if (controller != null) {
+            val state = controller.playbackState?.state
             when (action) {
                 ACTION_DIRECT_PLAY_PAUSE -> {
-                    val state = controller.playbackState?.state
                     if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) {
                         controller.transportControls.pause()
                     } else {
                         controller.transportControls.play()
+                        if (state == null || state == PlaybackState.STATE_NONE || state == PlaybackState.STATE_STOPPED) {
+                            sendMediaButtonToPackage(
+                                context,
+                                controller.packageName ?: SPOTIFY_MAIN_PACKAGE,
+                                KeyEvent.KEYCODE_MEDIA_PLAY
+                            )
+                            return false
+                        }
                     }
                 }
                 ACTION_DIRECT_NEXT -> controller.transportControls.skipToNext()
@@ -110,14 +141,10 @@ object SpotifySessionController {
             else -> return false
         }
 
-        val spotifyPkg = findInstalledSpotifyPackage(context)
-        if (spotifyPkg != null) {
-            sendMediaButtonToPackage(context, spotifyPkg, keyCode)
-        } else {
-            val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            audioManager?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-            audioManager?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-        }
+        val spotifyPkg = findInstalledSpotifyPackage(context) ?: SPOTIFY_MAIN_PACKAGE
+        // Never fall back to global AudioManager.dispatchMediaKeyEvent: that hijacks
+        // background apps like YouTube when Spotify has no active session.
+        sendMediaButtonToPackage(context, spotifyPkg, keyCode)
         return false
     }
 
@@ -140,45 +167,76 @@ object SpotifySessionController {
         return null
     }
 
+    private fun resolveSpotifyMediaButtonComponents(context: Context, packageName: String): List<ComponentName> {
+        val pm = context.packageManager
+        val probe = Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(packageName)
+        val resolved = try {
+            val matches = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryBroadcastReceivers(probe, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryBroadcastReceivers(probe, 0)
+            }
+            matches.mapNotNull { info ->
+                val actInfo = info.activityInfo ?: return@mapNotNull null
+                if (!actInfo.exported) return@mapNotNull null
+                ComponentName(actInfo.packageName, actInfo.name)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (resolved.isNotEmpty()) return resolved
+        return if (packageName == SPOTIFY_MAIN_PACKAGE) {
+            KNOWN_SPOTIFY_MEDIA_BUTTON_RECEIVERS.map { ComponentName(packageName, it) }
+        } else {
+            emptyList()
+        }
+    }
+
     private fun sendMediaButtonToPackage(context: Context, packageName: String, keyCode: Int) {
         val appCtx = context.applicationContext
         val downEvent = KeyEvent(KeyEvent.ACTION_DOWN, keyCode)
         val upEvent = KeyEvent(KeyEvent.ACTION_UP, keyCode)
+        val components = resolveSpotifyMediaButtonComponents(appCtx, packageName)
 
-        if (packageName == SPOTIFY_MAIN_PACKAGE) {
+        var sentExplicit = false
+        for (component in components) {
             try {
                 val explicitDown = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-                    component = ComponentName(SPOTIFY_MAIN_PACKAGE, SPOTIFY_MEDIA_BUTTON_RECEIVER)
+                    this.component = component
+                    `package` = packageName
                     putExtra(Intent.EXTRA_KEY_EVENT, downEvent)
                     addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
                 }
                 val explicitUp = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-                    component = ComponentName(SPOTIFY_MAIN_PACKAGE, SPOTIFY_MEDIA_BUTTON_RECEIVER)
+                    this.component = component
+                    `package` = packageName
                     putExtra(Intent.EXTRA_KEY_EVENT, upEvent)
                     addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
                 }
                 appCtx.sendOrderedBroadcast(explicitDown, null)
                 appCtx.sendOrderedBroadcast(explicitUp, null)
+                sentExplicit = true
             } catch (_: Exception) {
             }
         }
 
-        // Also send package-scoped ACTION_MEDIA_BUTTON so Spotify's active media receiver handles it
-        // regardless of internal receiver class variations across Spotify versions.
-        try {
-            val pkgDown = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-                setPackage(packageName)
-                putExtra(Intent.EXTRA_KEY_EVENT, downEvent)
-                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+        if (!sentExplicit) {
+            try {
+                val pkgDown = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                    setPackage(packageName)
+                    putExtra(Intent.EXTRA_KEY_EVENT, downEvent)
+                    addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+                }
+                val pkgUp = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                    setPackage(packageName)
+                    putExtra(Intent.EXTRA_KEY_EVENT, upEvent)
+                    addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+                }
+                appCtx.sendOrderedBroadcast(pkgDown, null)
+                appCtx.sendOrderedBroadcast(pkgUp, null)
+            } catch (_: Exception) {
             }
-            val pkgUp = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-                setPackage(packageName)
-                putExtra(Intent.EXTRA_KEY_EVENT, upEvent)
-                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
-            }
-            appCtx.sendOrderedBroadcast(pkgDown, null)
-            appCtx.sendOrderedBroadcast(pkgUp, null)
-        } catch (_: Exception) {
         }
     }
 }

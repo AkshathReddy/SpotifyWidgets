@@ -231,6 +231,18 @@ class SpotifyWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.btn_next, nextPending)
             views.setOnClickPendingIntent(R.id.btn_prev, prevPending)
 
+            views.setOnClickPendingIntent(R.id.btn_top_play_pause, playPending)
+            views.setOnClickPendingIntent(R.id.btn_top_next, nextPending)
+            views.setOnClickPendingIntent(R.id.btn_top_prev, prevPending)
+
+            views.setOnClickPendingIntent(R.id.btn_top_left_play_pause, playPending)
+            views.setOnClickPendingIntent(R.id.btn_top_left_next, nextPending)
+            views.setOnClickPendingIntent(R.id.btn_top_left_prev, prevPending)
+
+            views.setOnClickPendingIntent(R.id.btn_art_play_pause, playPending)
+            views.setOnClickPendingIntent(R.id.btn_art_next, nextPending)
+            views.setOnClickPendingIntent(R.id.btn_art_prev, prevPending)
+
             val launchIntent = context.packageManager.getLaunchIntentForPackage("com.spotify.music")
                 ?: context.packageManager.getLaunchIntentForPackage("com.spotify.lite")
             if (launchIntent != null) {

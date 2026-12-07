@@ -314,7 +314,7 @@ object WidgetRenderer {
         }
 
         val effectiveColors = if (wallpaperCrop != null) {
-            adaptColorsForBackdrop(colors, WallpaperBackdropHelper.isBitmapDark(wallpaperCrop))
+            adaptColorsForBackdrop(colors, wallpaperCrop)
         } else {
             colors
         }
@@ -407,6 +407,25 @@ object WidgetRenderer {
             )
         }
 
+        val lyricsActive = settings.enableLyrics && showLyrics
+        val lyricsPos = settings.lyricsControlsPosition
+        val topRightReservedWidthDp = if (lyricsActive && lyricsPos == LyricsControlsPosition.TOP_RIGHT &&
+            bucket != WidgetSizeBucket.TINY &&
+            bucket != WidgetSizeBucket.COMPACT_WIDE &&
+            !(bucket == WidgetSizeBucket.MINI_TALL && settings.displayMode == WidgetDisplayMode.SQUARE)
+        ) {
+            val (topSideDp, topCenterDp) = computeTopRightLyricsButtonSizesDp(
+                bucket = bucket,
+                displayMode = settings.displayMode,
+                widthDp = widthDp,
+                artSizeDp = artSizeDp,
+                requestedScale = settings.buttonScale
+            )
+            topSideDp * 2f + topCenterDp + 26f
+        } else {
+            0f
+        }
+
         // Font switching: Google Sans rendered via crisp bitmap vs native Device/System Font via TextView
         if (settings.widgetFont == WidgetFont.GOOGLE_SANS) {
             views.setViewVisibility(R.id.text_image, View.VISIBLE)
@@ -424,7 +443,8 @@ object WidgetRenderer {
                 title = title,
                 artist = artist,
                 titleColor = effectiveColors.textColor,
-                artistColor = effectiveColors.subTextColor
+                artistColor = effectiveColors.subTextColor,
+                topRightReservedWidthDp = topRightReservedWidthDp
             )
             views.setImageViewBitmap(R.id.text_image, textBitmap)
             views.setContentDescription(R.id.text_image, "$title, $artist")
@@ -478,13 +498,18 @@ object WidgetRenderer {
             densityDpi = densityDpi,
             showProgress = settings.showProgressBar,
             widgetFont = settings.widgetFont,
-            showLyrics = settings.enableLyrics && showLyrics,
+            buttonStyle = settings.buttonStyle,
+            buttonScale = settings.buttonScale,
+            isPlaying = isPlaying,
+            showLyrics = lyricsActive,
+            lyricsControlsPosition = lyricsPos,
             lyrics = lyrics,
             title = title,
             artist = artist,
             positionMs = positionMs,
             durationMs = durationMs,
-            colors = effectiveColors
+            colors = effectiveColors,
+            albumArt = sourceArt
         )
 
         SpotifyWidgetProvider.setupIntents(
@@ -576,7 +601,7 @@ object WidgetRenderer {
         }
 
         if (updateLyrics && settings.enableLyrics) {
-            applyLyricsOrControls(
+            updateLyricsBitmapOnly(
                 context = context,
                 views = views,
                 bucket = bucket,
@@ -590,7 +615,7 @@ object WidgetRenderer {
                 densityDpi = densityDpi,
                 showProgress = settings.showProgressBar,
                 widgetFont = settings.widgetFont,
-                showLyrics = true,
+                lyricsControlsPosition = settings.lyricsControlsPosition,
                 lyrics = lyrics,
                 title = title,
                 artist = artist,
@@ -682,9 +707,10 @@ object WidgetRenderer {
         title: String,
         artist: String,
         titleColor: Int,
-        artistColor: Int
+        artistColor: Int,
+        topRightReservedWidthDp: Float = 0f
     ): Bitmap {
-        val availWidthDp = when {
+        val baseAvailWidthDp = when {
             displayMode == WidgetDisplayMode.LEFT_THIRD && bucket == WidgetSizeBucket.TINY ->
                 (widthDp * 2f / 3f) - 20f - centerBtnDp - 8f
             displayMode == WidgetDisplayMode.LEFT_THIRD && bucket == WidgetSizeBucket.COMPACT_WIDE ->
@@ -701,7 +727,8 @@ object WidgetRenderer {
                 widthDp - 36f
             else ->
                 widthDp - 32f - artSizeDp - 14f
-        }.coerceIn(72f, 440f)
+        }
+        val availWidthDp = (baseAvailWidthDp - topRightReservedWidthDp).coerceIn(56f, 440f)
 
         val rawPxW = (availWidthDp * density).roundToInt().coerceAtLeast(48)
         val scale = if (rawPxW > MAX_TEXT_WIDTH_PX) MAX_TEXT_WIDTH_PX.toFloat() / rawPxW else 1f
@@ -741,7 +768,9 @@ object WidgetRenderer {
         bitmap.density = (densityDpi * scale).roundToInt().coerceAtLeast(120)
         val canvas = Canvas(bitmap)
 
-        val centered = (bucket == WidgetSizeBucket.LARGE_TALL && displayMode == WidgetDisplayMode.SQUARE)
+        val centered = (bucket == WidgetSizeBucket.LARGE_TALL &&
+            displayMode == WidgetDisplayMode.SQUARE &&
+            topRightReservedWidthDp <= 0f)
         val ellipsizedTitle = TextUtils.ellipsize(title, titlePaint, pxW.toFloat(), TextUtils.TruncateAt.END).toString()
         val titleX = if (centered) {
             ((pxW - titlePaint.measureText(ellipsizedTitle)) / 2f).coerceAtLeast(0f)
@@ -794,13 +823,23 @@ object WidgetRenderer {
         density: Float,
         densityDpi: Int,
         buttonColor: Int,
-        style: ButtonStyle
+        style: ButtonStyle,
+        shadowColor: Int = 0
     ): Bitmap {
         val pxSize = (sizeDp * density).roundToInt().coerceIn(24, 380)
         val bitmap = Bitmap.createBitmap(pxSize, pxSize, Bitmap.Config.ARGB_8888)
         bitmap.density = densityDpi
         val canvas = Canvas(bitmap)
-        val s = pxSize.toFloat()
+        val hasShadow = shadowColor != 0
+        val shadowPad = if (hasShadow) pxSize * 0.05f else 0f
+        val s = pxSize.toFloat() - shadowPad * 2f
+        val shadowRadius = if (hasShadow) (pxSize * 0.075f).coerceIn(1.5f, 3.8f) else 0f
+        val shadowDy = if (hasShadow) (pxSize * 0.025f).coerceIn(0.5f, 1.5f) else 0f
+
+        canvas.save()
+        if (hasShadow) {
+            canvas.translate(shadowPad, shadowPad)
+        }
 
         val isPlayPause = (type == ControlIconType.PLAY || type == ControlIconType.PAUSE)
         val contrastingGlyphColor = if (ColorUtils.calculateContrast(Color.BLACK, buttonColor) >=
@@ -813,26 +852,37 @@ object WidgetRenderer {
 
         when (style) {
             ButtonStyle.SOLID -> {
-                drawVectorGlyph24(canvas, s, type, buttonColor, rounded = false, scaleInside = 1f)
+                drawVectorGlyph24(
+                    canvas, s, type, buttonColor, rounded = false, scaleInside = 1f,
+                    shadowRadius = shadowRadius, shadowDy = shadowDy, shadowColor = shadowColor
+                )
             }
             ButtonStyle.SPOTIFY_CIRCLE -> {
                 if (isPlayPause) {
-                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = buttonColor }
+                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = buttonColor
+                        if (hasShadow) setShadowLayer(shadowRadius, 0f, shadowDy, shadowColor)
+                    }
                     canvas.drawCircle(s / 2f, s / 2f, s * 0.46f, bgPaint)
                     drawVectorGlyph24(canvas, s, type, contrastingGlyphColor, rounded = true, scaleInside = 0.68f)
                 } else {
-                    drawVectorGlyph24(canvas, s, type, buttonColor, rounded = true, scaleInside = 0.92f)
+                    drawVectorGlyph24(
+                        canvas, s, type, buttonColor, rounded = true, scaleInside = 0.92f,
+                        shadowRadius = shadowRadius, shadowDy = shadowDy, shadowColor = shadowColor
+                    )
                 }
             }
             ButtonStyle.GLASS_PILL -> {
                 val backdropAlpha = if (isPlayPause) 58 else 36
                 val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = ColorUtils.setAlphaComponent(buttonColor, backdropAlpha)
+                    if (hasShadow) setShadowLayer(shadowRadius, 0f, shadowDy, shadowColor)
                 }
                 canvas.drawCircle(s / 2f, s / 2f, s * 0.46f, bgPaint)
                 drawVectorGlyph24(
                     canvas, s, type, buttonColor, rounded = true,
-                    scaleInside = if (isPlayPause) 0.68f else 0.72f
+                    scaleInside = if (isPlayPause) 0.68f else 0.72f,
+                    shadowRadius = shadowRadius, shadowDy = shadowDy, shadowColor = shadowColor
                 )
             }
             ButtonStyle.OUTLINED_RING -> {
@@ -842,18 +892,29 @@ object WidgetRenderer {
                         color = buttonColor
                         this.style = Paint.Style.STROKE
                         strokeWidth = strokeW
+                        if (hasShadow) setShadowLayer(shadowRadius, 0f, shadowDy, shadowColor)
                     }
                     canvas.drawCircle(s / 2f, s / 2f, s * 0.44f, ringPaint)
-                    drawVectorGlyph24(canvas, s, type, buttonColor, rounded = true, scaleInside = 0.64f)
+                    drawVectorGlyph24(
+                        canvas, s, type, buttonColor, rounded = true, scaleInside = 0.64f,
+                        shadowRadius = shadowRadius, shadowDy = shadowDy, shadowColor = shadowColor
+                    )
                 } else {
-                    drawVectorGlyph24(canvas, s, type, buttonColor, rounded = true, scaleInside = 0.90f)
+                    drawVectorGlyph24(
+                        canvas, s, type, buttonColor, rounded = true, scaleInside = 0.90f,
+                        shadowRadius = shadowRadius, shadowDy = shadowDy, shadowColor = shadowColor
+                    )
                 }
             }
             ButtonStyle.MINIMAL_ROUNDED -> {
-                drawVectorGlyph24(canvas, s, type, buttonColor, rounded = true, scaleInside = 0.95f)
+                drawVectorGlyph24(
+                    canvas, s, type, buttonColor, rounded = true, scaleInside = 0.95f,
+                    shadowRadius = shadowRadius, shadowDy = shadowDy, shadowColor = shadowColor
+                )
             }
         }
 
+        canvas.restore()
         return bitmap
     }
 
@@ -863,7 +924,10 @@ object WidgetRenderer {
         type: ControlIconType,
         color: Int,
         rounded: Boolean,
-        scaleInside: Float
+        scaleInside: Float,
+        shadowRadius: Float = 0f,
+        shadowDy: Float = 0f,
+        shadowColor: Int = 0
     ) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color
@@ -872,6 +936,9 @@ object WidgetRenderer {
                 strokeWidth = (canvasSizePx / 24f) * 1.4f * scaleInside
                 strokeJoin = Paint.Join.ROUND
                 strokeCap = Paint.Cap.ROUND
+            }
+            if (shadowColor != 0 && shadowRadius > 0f) {
+                setShadowLayer(shadowRadius, 0f, shadowDy, shadowColor)
             }
         }
 
@@ -1079,6 +1146,145 @@ object WidgetRenderer {
         }
     }
 
+    private fun computeTopRightLyricsButtonSizesDp(
+        bucket: WidgetSizeBucket,
+        displayMode: WidgetDisplayMode,
+        widthDp: Float,
+        artSizeDp: Float,
+        requestedScale: Float
+    ): Pair<Float, Float> {
+        val scale = requestedScale.coerceIn(WidgetPrefs.MIN_BUTTON_SCALE, WidgetPrefs.MAX_BUTTON_SCALE)
+        if (bucket == WidgetSizeBucket.TINY) {
+            return 0f to (20f * scale).coerceIn(16f, 24f)
+        }
+        if (bucket == WidgetSizeBucket.COMPACT_WIDE) {
+            return (16f * scale).coerceIn(14f, 20f) to (20f * scale).coerceIn(17f, 24f)
+        }
+        var center = when (bucket) {
+            WidgetSizeBucket.TINY,
+            WidgetSizeBucket.COMPACT_WIDE,
+            WidgetSizeBucket.MINI_TALL -> 22f
+            WidgetSizeBucket.STANDARD -> 29f
+            WidgetSizeBucket.LARGE_WIDE,
+            WidgetSizeBucket.LARGE_TALL -> 32f
+        } * scale
+        var side = (center * 0.78f).coerceAtLeast(16f)
+
+        if (!(bucket == WidgetSizeBucket.MINI_TALL && displayMode == WidgetDisplayMode.SQUARE)) {
+            val infoColWidthDp = when {
+                displayMode == WidgetDisplayMode.LEFT_THIRD -> (widthDp * 2f / 3f) - 28f
+                bucket == WidgetSizeBucket.LARGE_TALL -> widthDp - 36f
+                else -> widthDp - 32f - artSizeDp - 14f
+            }.coerceAtLeast(72f)
+            val maxControlsWidth = (infoColWidthDp * 0.45f).coerceAtLeast(52f)
+            val padTotal = 20f
+            val needed = side * 2f + center + padTotal
+            if (needed > maxControlsWidth) {
+                val f = (maxControlsWidth - padTotal).coerceAtLeast(32f) / (side * 2f + center).coerceAtLeast(1f)
+                side *= f
+                center *= f
+            }
+        }
+        return side.coerceAtLeast(14f) to center.coerceAtLeast(18f)
+    }
+
+    private fun computeAlbumOverlayButtonSizesDp(
+        bucket: WidgetSizeBucket,
+        displayMode: WidgetDisplayMode,
+        widthDp: Float,
+        heightDp: Float,
+        artSizeDp: Float,
+        requestedScale: Float
+    ): Triple<Float, Float, Boolean> {
+        val scale = requestedScale.coerceIn(WidgetPrefs.MIN_BUTTON_SCALE, WidgetPrefs.MAX_BUTTON_SCALE)
+        val coverWidthDp = if (displayMode == WidgetDisplayMode.LEFT_THIRD) widthDp / 3f else artSizeDp
+        val coverHeightDp = if (displayMode == WidgetDisplayMode.LEFT_THIRD) heightDp else artSizeDp
+
+        if (bucket == WidgetSizeBucket.TINY || coverWidthDp < 54f) {
+            val center = (min(coverWidthDp, coverHeightDp) * 0.48f * scale).coerceIn(18f, 28f)
+            return Triple(0f, center, false)
+        }
+
+        var center = (coverWidthDp * 0.28f * scale).coerceIn(20f, 36f)
+        var side = (center * 0.78f).coerceIn(16f, 28f)
+        val padTotal = 16f
+        val maxW = (coverWidthDp - 8f).coerceAtLeast(36f)
+        if (side * 2f + center + padTotal > maxW) {
+            val f = (maxW - padTotal).coerceAtLeast(24f) / (side * 2f + center).coerceAtLeast(1f)
+            side *= f
+            center *= f
+        }
+        val maxH = (coverHeightDp * 0.42f).coerceAtLeast(18f)
+        if (center > maxH) {
+            val f = maxH / center
+            center *= f
+            side *= f
+        }
+        return Triple(side.coerceAtLeast(13f), center.coerceAtLeast(18f), true)
+    }
+
+    private fun bindLyricsControlGroup(
+        views: RemoteViews,
+        prevId: Int?,
+        playPauseId: Int,
+        nextId: Int?,
+        showSkip: Boolean,
+        sideDp: Float,
+        centerDp: Float,
+        isPlaying: Boolean,
+        density: Float,
+        densityDpi: Int,
+        buttonColor: Int,
+        buttonStyle: ButtonStyle,
+        shadowColor: Int = 0
+    ) {
+        views.setImageViewBitmap(
+            playPauseId,
+            createButtonBitmap(
+                type = if (isPlaying) ControlIconType.PAUSE else ControlIconType.PLAY,
+                sizeDp = centerDp,
+                density = density,
+                densityDpi = densityDpi,
+                buttonColor = buttonColor,
+                style = buttonStyle,
+                shadowColor = shadowColor
+            )
+        )
+        if (prevId != null && nextId != null) {
+            if (showSkip) {
+                views.setViewVisibility(prevId, View.VISIBLE)
+                views.setViewVisibility(nextId, View.VISIBLE)
+                views.setImageViewBitmap(
+                    prevId,
+                    createButtonBitmap(
+                        type = ControlIconType.PREV,
+                        sizeDp = sideDp,
+                        density = density,
+                        densityDpi = densityDpi,
+                        buttonColor = buttonColor,
+                        style = buttonStyle,
+                        shadowColor = shadowColor
+                    )
+                )
+                views.setImageViewBitmap(
+                    nextId,
+                    createButtonBitmap(
+                        type = ControlIconType.NEXT,
+                        sizeDp = sideDp,
+                        density = density,
+                        densityDpi = densityDpi,
+                        buttonColor = buttonColor,
+                        style = buttonStyle,
+                        shadowColor = shadowColor
+                    )
+                )
+            } else {
+                views.setViewVisibility(prevId, View.GONE)
+                views.setViewVisibility(nextId, View.GONE)
+            }
+        }
+    }
+
     private fun applyLyricsOrControls(
         context: Context,
         views: RemoteViews,
@@ -1093,13 +1299,18 @@ object WidgetRenderer {
         densityDpi: Int,
         showProgress: Boolean,
         widgetFont: WidgetFont,
+        buttonStyle: ButtonStyle,
+        buttonScale: Float,
+        isPlaying: Boolean,
         showLyrics: Boolean,
+        lyricsControlsPosition: LyricsControlsPosition,
         lyrics: TrackLyrics?,
         title: String,
         artist: String,
         positionMs: Long,
         durationMs: Long,
-        colors: WidgetColors
+        colors: WidgetColors,
+        albumArt: Bitmap? = null
     ) {
         if (!showLyrics) {
             if (bucket == WidgetSizeBucket.TINY) {
@@ -1108,6 +1319,9 @@ object WidgetRenderer {
                 views.setViewVisibility(R.id.controls_container, View.VISIBLE)
             }
             views.setViewVisibility(R.id.lyrics_image, View.GONE)
+            views.setViewVisibility(R.id.lyrics_top_right_controls, View.GONE)
+            views.setViewVisibility(R.id.lyrics_top_left_controls, View.GONE)
+            views.setViewVisibility(R.id.lyrics_bottom_left_controls, View.GONE)
             return
         }
 
@@ -1118,6 +1332,147 @@ object WidgetRenderer {
         }
         views.setViewVisibility(R.id.lyrics_image, View.VISIBLE)
 
+        when (lyricsControlsPosition) {
+            LyricsControlsPosition.TOP_RIGHT -> {
+                views.setViewVisibility(R.id.lyrics_top_right_controls, View.VISIBLE)
+                views.setViewVisibility(R.id.lyrics_top_left_controls, View.GONE)
+                views.setViewVisibility(R.id.lyrics_bottom_left_controls, View.GONE)
+                val (topSideDp, topCenterDp) = computeTopRightLyricsButtonSizesDp(
+                    bucket = bucket,
+                    displayMode = displayMode,
+                    widthDp = widthDp,
+                    artSizeDp = artSizeDp,
+                    requestedScale = buttonScale
+                )
+                bindLyricsControlGroup(
+                    views = views,
+                    prevId = if (bucket == WidgetSizeBucket.TINY) null else R.id.btn_top_prev,
+                    playPauseId = R.id.btn_top_play_pause,
+                    nextId = if (bucket == WidgetSizeBucket.TINY) null else R.id.btn_top_next,
+                    showSkip = bucket != WidgetSizeBucket.TINY,
+                    sideDp = topSideDp,
+                    centerDp = topCenterDp,
+                    isPlaying = isPlaying,
+                    density = density,
+                    densityDpi = densityDpi,
+                    buttonColor = colors.buttonColor,
+                    buttonStyle = buttonStyle
+                )
+            }
+            LyricsControlsPosition.TOP_LEFT -> {
+                views.setViewVisibility(R.id.lyrics_top_right_controls, View.GONE)
+                views.setViewVisibility(R.id.lyrics_top_left_controls, View.VISIBLE)
+                views.setViewVisibility(R.id.lyrics_bottom_left_controls, View.GONE)
+                val (artSideDp, artCenterDp, showSkip) = computeAlbumOverlayButtonSizesDp(
+                    bucket = bucket,
+                    displayMode = displayMode,
+                    widthDp = widthDp,
+                    heightDp = heightDp,
+                    artSizeDp = artSizeDp,
+                    requestedScale = buttonScale
+                )
+                val (overlayColor, overlayShadow) = resolveOverlayControlColors(
+                    albumArt = albumArt,
+                    paletteColors = colors,
+                    isTopRegion = true
+                )
+                bindLyricsControlGroup(
+                    views = views,
+                    prevId = if (bucket == WidgetSizeBucket.TINY) null else R.id.btn_top_left_prev,
+                    playPauseId = R.id.btn_top_left_play_pause,
+                    nextId = if (bucket == WidgetSizeBucket.TINY) null else R.id.btn_top_left_next,
+                    showSkip = showSkip,
+                    sideDp = artSideDp,
+                    centerDp = artCenterDp,
+                    isPlaying = isPlaying,
+                    density = density,
+                    densityDpi = densityDpi,
+                    buttonColor = overlayColor,
+                    buttonStyle = buttonStyle,
+                    shadowColor = overlayShadow
+                )
+            }
+            LyricsControlsPosition.BOTTOM_LEFT -> {
+                views.setViewVisibility(R.id.lyrics_top_right_controls, View.GONE)
+                views.setViewVisibility(R.id.lyrics_top_left_controls, View.GONE)
+                views.setViewVisibility(R.id.lyrics_bottom_left_controls, View.VISIBLE)
+                val (artSideDp, artCenterDp, showSkip) = computeAlbumOverlayButtonSizesDp(
+                    bucket = bucket,
+                    displayMode = displayMode,
+                    widthDp = widthDp,
+                    heightDp = heightDp,
+                    artSizeDp = artSizeDp,
+                    requestedScale = buttonScale
+                )
+                val (overlayColor, overlayShadow) = resolveOverlayControlColors(
+                    albumArt = albumArt,
+                    paletteColors = colors,
+                    isTopRegion = false
+                )
+                bindLyricsControlGroup(
+                    views = views,
+                    prevId = if (bucket == WidgetSizeBucket.TINY) null else R.id.btn_art_prev,
+                    playPauseId = R.id.btn_art_play_pause,
+                    nextId = if (bucket == WidgetSizeBucket.TINY) null else R.id.btn_art_next,
+                    showSkip = showSkip,
+                    sideDp = artSideDp,
+                    centerDp = artCenterDp,
+                    isPlaying = isPlaying,
+                    density = density,
+                    densityDpi = densityDpi,
+                    buttonColor = overlayColor,
+                    buttonStyle = buttonStyle,
+                    shadowColor = overlayShadow
+                )
+            }
+        }
+
+        updateLyricsBitmapOnly(
+            context = context,
+            views = views,
+            bucket = bucket,
+            displayMode = displayMode,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            artSizeDp = artSizeDp,
+            sideBtnDp = sideBtnDp,
+            centerBtnDp = centerBtnDp,
+            density = density,
+            densityDpi = densityDpi,
+            showProgress = showProgress,
+            widgetFont = widgetFont,
+            lyricsControlsPosition = lyricsControlsPosition,
+            lyrics = lyrics,
+            title = title,
+            artist = artist,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            colors = colors
+        )
+    }
+
+    private fun updateLyricsBitmapOnly(
+        context: Context,
+        views: RemoteViews,
+        bucket: WidgetSizeBucket,
+        displayMode: WidgetDisplayMode,
+        widthDp: Float,
+        heightDp: Float,
+        artSizeDp: Float,
+        sideBtnDp: Float,
+        centerBtnDp: Float,
+        density: Float,
+        densityDpi: Int,
+        showProgress: Boolean,
+        widgetFont: WidgetFont,
+        lyricsControlsPosition: LyricsControlsPosition,
+        lyrics: TrackLyrics?,
+        title: String,
+        artist: String,
+        positionMs: Long,
+        durationMs: Long,
+        colors: WidgetColors
+    ) {
         val effectiveLyrics = lyrics ?: LyricsRepository.getCached(title, artist)
         val bmp = createLyricsBitmap(
             context = context,
@@ -1132,6 +1487,7 @@ object WidgetRenderer {
             densityDpi = densityDpi,
             showProgress = showProgress,
             widgetFont = widgetFont,
+            lyricsControlsPosition = lyricsControlsPosition,
             lyrics = effectiveLyrics,
             positionMs = positionMs,
             durationMs = durationMs,
@@ -1153,6 +1509,7 @@ object WidgetRenderer {
         densityDpi: Int,
         showProgress: Boolean,
         widgetFont: WidgetFont,
+        lyricsControlsPosition: LyricsControlsPosition,
         lyrics: TrackLyrics?,
         positionMs: Long,
         durationMs: Long,
@@ -1177,10 +1534,17 @@ object WidgetRenderer {
                 widthDp - 32f - artSizeDp - 14f
         }.coerceIn(56f, 440f)
 
+        val topStackedCompact = (lyricsControlsPosition == LyricsControlsPosition.TOP_RIGHT &&
+            (bucket == WidgetSizeBucket.COMPACT_WIDE ||
+                bucket == WidgetSizeBucket.TINY ||
+                (bucket == WidgetSizeBucket.MINI_TALL && displayMode == WidgetDisplayMode.SQUARE)))
         val availHeightDp = when (bucket) {
-            WidgetSizeBucket.TINY -> (heightDp - 14f).coerceIn(28f, 52f)
-            WidgetSizeBucket.COMPACT_WIDE -> (heightDp - 16f).coerceIn(32f, 64f)
-            WidgetSizeBucket.MINI_TALL -> if (showProgress) 34f else 48f
+            WidgetSizeBucket.TINY ->
+                if (topStackedCompact) (heightDp - 36f).coerceIn(18f, 34f) else (heightDp - 14f).coerceIn(28f, 52f)
+            WidgetSizeBucket.COMPACT_WIDE ->
+                if (topStackedCompact) (heightDp - 42f).coerceIn(20f, 40f) else (heightDp - 16f).coerceIn(32f, 64f)
+            WidgetSizeBucket.MINI_TALL ->
+                if (topStackedCompact) (if (showProgress) 22f else 30f) else (if (showProgress) 34f else 48f)
             WidgetSizeBucket.STANDARD -> if (showProgress) 46f else (heightDp - 86f).coerceIn(52f, 82f)
             WidgetSizeBucket.LARGE_WIDE -> if (showProgress) 64f else (heightDp - 96f).coerceIn(66f, 112f)
             WidgetSizeBucket.LARGE_TALL -> if (showProgress) 62f else (heightDp - artSizeDp - 96f).coerceIn(58f, 108f)
@@ -1314,16 +1678,182 @@ object WidgetRenderer {
         }
     }
 
-    private fun adaptColorsForBackdrop(colors: WidgetColors, isBackdropDark: Boolean): WidgetColors {
-        val textColor = if (isBackdropDark) Color.WHITE else Color.parseColor("#141414")
-        val subTextColor = if (isBackdropDark) Color.parseColor("#E0E0E0") else Color.parseColor("#3E3E3E")
-        val buttonColor = textColor
+    private fun sampleAverageColor(
+        bitmap: Bitmap,
+        startXFrac: Float = 0f,
+        endXFrac: Float = 1f,
+        startYFrac: Float = 0f,
+        endYFrac: Float = 1f
+    ): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return Color.BLACK
+        val x0 = (w * startXFrac).toInt().coerceIn(0, w - 1)
+        val x1 = (w * endXFrac).toInt().coerceIn(x0, w - 1)
+        val y0 = (h * startYFrac).toInt().coerceIn(0, h - 1)
+        val y1 = (h * endYFrac).toInt().coerceIn(y0, h - 1)
+        var rSum = 0L
+        var gSum = 0L
+        var bSum = 0L
+        var count = 0L
+        val cols = 8
+        val rows = 4
+        for (ry in 0 until rows) {
+            val y = y0 + ((y1 - y0) * (ry + 0.5f) / rows).toInt().coerceIn(0, max(0, y1 - y0))
+            for (rx in 0 until cols) {
+                val x = x0 + ((x1 - x0) * (rx + 0.5f) / cols).toInt().coerceIn(0, max(0, x1 - x0))
+                val c = bitmap.getPixel(x, y)
+                rSum += Color.red(c)
+                gSum += Color.green(c)
+                bSum += Color.blue(c)
+                count++
+            }
+        }
+        return if (count == 0L) Color.BLACK else Color.rgb((rSum / count).toInt(), (gSum / count).toInt(), (bSum / count).toInt())
+    }
+
+    private fun colorChroma(color: Int): Int {
+        val r = Color.red(color)
+        val g = Color.green(color)
+        val b = Color.blue(color)
+        return max(r, max(g, b)) - min(r, min(g, b))
+    }
+
+    private fun ensureContrast(fgColor: Int, bgColor: Int, minContrast: Double, preferLight: Boolean): Int {
+        val opaqueBg = Color.rgb(Color.red(bgColor), Color.green(bgColor), Color.blue(bgColor))
+        if (ColorUtils.calculateContrast(fgColor, opaqueBg) >= minContrast) return fgColor
+        val target = if (preferLight) Color.WHITE else Color.parseColor("#0D0D0D")
+        for (step in 1..10) {
+            val blended = ColorUtils.blendARGB(fgColor, target, step / 10f)
+            if (ColorUtils.calculateContrast(blended, opaqueBg) >= minContrast) {
+                return blended
+            }
+        }
+        return target
+    }
+
+    /**
+     * Picks an album-derived button color and soft contrasting shadow for buttons overlaid on the
+     * top or bottom strip of the album art so they stay crisp without any box backdrop.
+     */
+    fun resolveOverlayControlColors(
+        albumArt: Bitmap?,
+        paletteColors: WidgetColors,
+        isTopRegion: Boolean
+    ): Pair<Int, Int> {
+        if (albumArt == null || albumArt.isRecycled || albumArt.width <= 0 || albumArt.height <= 0) {
+            val shadow = if (ColorUtils.calculateLuminance(paletteColors.buttonColor) > 0.45) {
+                Color.argb(170, 0, 0, 0)
+            } else {
+                Color.argb(160, 255, 255, 255)
+            }
+            return paletteColors.buttonColor to shadow
+        }
+
+        val regionColor = if (isTopRegion) {
+            sampleAverageColor(albumArt, 0.16f, 0.84f, 0.02f, 0.26f)
+        } else {
+            sampleAverageColor(albumArt, 0.16f, 0.84f, 0.74f, 0.98f)
+        }
+        val regionIsDark = ColorUtils.calculateLuminance(regionColor) < 0.42
+        val palette = Palette.from(albumArt).generate()
+
+        val rawCandidates = listOfNotNull(
+            palette.vibrantSwatch?.rgb,
+            palette.lightVibrantSwatch?.rgb,
+            palette.darkVibrantSwatch?.rgb,
+            palette.dominantSwatch?.rgb,
+            palette.mutedSwatch?.rgb,
+            palette.lightMutedSwatch?.rgb,
+            palette.darkMutedSwatch?.rgb,
+            paletteColors.buttonColor,
+            paletteColors.color2,
+            paletteColors.color1,
+            paletteColors.color3
+        ).distinct()
+
+        // Prefer an unmodified album swatch that already hits strong contrast (>= 4.5:1)
+        // with vibrant/colorful swatches beating neutral white/gray when both pass.
+        var bestRaw: Int? = null
+        var bestScore = -1.0
+        for (c in rawCandidates) {
+            val contrast = ColorUtils.calculateContrast(c, regionColor)
+            val chromaBonus = (colorChroma(c) / 255.0) * 1.4
+            val score = if (contrast >= 4.5) contrast + chromaBonus else contrast * 0.5
+            if (score > bestScore) {
+                bestScore = score
+                bestRaw = c
+            }
+        }
+
+        val chosenButtonColor = if (bestRaw != null && ColorUtils.calculateContrast(bestRaw, regionColor) >= 4.5) {
+            bestRaw
+        } else {
+            val seedHue = palette.vibrantSwatch?.rgb
+                ?: palette.lightVibrantSwatch?.rgb
+                ?: palette.darkVibrantSwatch?.rgb
+                ?: palette.dominantSwatch?.rgb
+                ?: paletteColors.buttonColor
+            ensureContrast(seedHue, regionColor, minContrast = 5.5, preferLight = regionIsDark)
+        }
+
+        val shadowColor = if (ColorUtils.calculateLuminance(chosenButtonColor) > 0.45) {
+            ColorUtils.setAlphaComponent(ColorUtils.blendARGB(chosenButtonColor, Color.BLACK, 0.85f), 185)
+        } else {
+            ColorUtils.setAlphaComponent(ColorUtils.blendARGB(chosenButtonColor, Color.WHITE, 0.90f), 175)
+        }
+        return chosenButtonColor to shadowColor
+    }
+
+    fun adaptColorsForBackdrop(colors: WidgetColors, wallpaperCrop: Bitmap): WidgetColors {
+        val isBackdropDark = WallpaperBackdropHelper.isBitmapDark(wallpaperCrop)
+        val rawAvgCrop = sampleAverageColor(wallpaperCrop)
+        val scrimColor = if (isBackdropDark) {
+            Color.argb(64, 12, 16, 22)
+        } else {
+            Color.argb(84, 255, 255, 255)
+        }
+        val effectiveBackdrop = ColorUtils.compositeColors(scrimColor, rawAvgCrop)
+
+        val candidates = listOf(colors.buttonColor, colors.color2, colors.color1, colors.color3).distinct()
+        var bestAccent = ensureContrast(colors.buttonColor, effectiveBackdrop, 4.2, preferLight = isBackdropDark)
+        var bestScore = -1.0
+        for (candidate in candidates) {
+            val contrastOk = ColorUtils.calculateContrast(candidate, effectiveBackdrop) >= 3.4
+            val adapted = if (contrastOk) {
+                candidate
+            } else {
+                ensureContrast(candidate, effectiveBackdrop, 4.2, preferLight = isBackdropDark)
+            }
+            val score = (colorChroma(adapted) / 255.0) * 3.0 +
+                ColorUtils.calculateContrast(adapted, effectiveBackdrop).coerceAtMost(8.0) * 0.25
+            if (score > bestScore) {
+                bestScore = score
+                bestAccent = adapted
+            }
+        }
+
+        val baseText = if (isBackdropDark) Color.WHITE else Color.parseColor("#141414")
+        val textColor = ensureContrast(
+            ColorUtils.blendARGB(baseText, bestAccent, 0.16f),
+            effectiveBackdrop,
+            minContrast = 7.0,
+            preferLight = isBackdropDark
+        )
+        val baseSub = if (isBackdropDark) Color.parseColor("#E0E0E0") else Color.parseColor("#3E3E3E")
+        val subTextColor = ensureContrast(
+            ColorUtils.blendARGB(baseSub, bestAccent, 0.30f),
+            effectiveBackdrop,
+            minContrast = 4.5,
+            preferLight = isBackdropDark
+        )
+
         return colors.copy(
             textColor = textColor,
             subTextColor = subTextColor,
-            buttonColor = buttonColor,
-            progressFillColor = buttonColor,
-            progressTrackColor = ColorUtils.setAlphaComponent(textColor, 65)
+            buttonColor = bestAccent,
+            progressFillColor = bestAccent,
+            progressTrackColor = ColorUtils.setAlphaComponent(textColor, 72)
         )
     }
 
@@ -1342,7 +1872,9 @@ object WidgetRenderer {
     ): Bitmap {
         var pxW = (widthDp * density).roundToInt().coerceAtLeast(1)
         var pxH = (heightDp * density).roundToInt().coerceAtLeast(1)
-        val maxCap = if (style == GradientStyle.FLOWING) 960_000 else MAX_BG_PIXELS
+        // Keep animated flowing gradients comfortably under 1 MB uncompressed so high-FPS
+        // RemoteViews updates never saturate Binder IPC or trigger OS background throttling.
+        val maxCap = if (style == GradientStyle.FLOWING) 260_000 else MAX_BG_PIXELS
         val totalPixels = pxW.toLong() * pxH.toLong()
         val scale = if (totalPixels > maxCap) {
             sqrt(maxCap.toDouble() / totalPixels.toDouble()).toFloat()

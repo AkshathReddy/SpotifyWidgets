@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.PlaybackState
+import android.net.Uri
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -107,6 +109,7 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
 
     var settings by remember { mutableStateOf(WidgetPrefs.load(context)) }
     var hasNotificationAccess by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
+    var isBatteryUnrestricted by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var wallpaperError by remember { mutableStateOf<String?>(null) }
     var previewSnapshot by remember { mutableStateOf(loadLivePreviewSnapshot(context)) }
 
@@ -119,6 +122,7 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasNotificationAccess = isNotificationListenerEnabled(context)
+                isBatteryUnrestricted = isIgnoringBatteryOptimizations(context)
                 // One-shot refresh when entering the app; stops immediately afterwards to save power
                 previewSnapshot = loadLivePreviewSnapshot(context)
             }
@@ -173,12 +177,26 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
             }
         )
 
+        BatteryOptimizationCard(
+            isUnrestricted = isBatteryUnrestricted,
+            onRequestUnrestricted = {
+                openBatteryOptimizationSettings(context)
+            }
+        )
+
         Text(
             text = "Live Preview",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
         WidgetLivePreview(settings = settings, snapshot = previewSnapshot)
+        if (settings.enableLyrics) {
+            Text(
+                text = "Tap the album cover above to preview lyrics & button placement",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
         Spacer(modifier = Modifier.height(2.dp))
 
@@ -276,6 +294,21 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                     }
                 )
             }
+
+            AnimatedVisibility(visible = settings.enableLyrics) {
+                Column(modifier = Modifier.padding(top = 10.dp)) {
+                    HorizontalDivider(modifier = Modifier.padding(bottom = 10.dp))
+                    SubSectionTitle("Controls Position in Lyrics Mode")
+                    LyricsControlsPosition.entries.forEach { pos ->
+                        RadioOptionRow(
+                            title = pos.title,
+                            subtitle = pos.subtitle,
+                            selected = settings.lyricsControlsPosition == pos,
+                            onClick = { applySettings(settings.copy(lyricsControlsPosition = pos)) }
+                        )
+                    }
+                }
+            }
         }
 
         // 2. Collapsible Playback Controls
@@ -363,6 +396,39 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                     checked = settings.showProgressBar,
                     onCheckedChange = { checked ->
                         applySettings(settings.copy(showProgressBar = checked))
+                    }
+                )
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        applySettings(settings.copy(backgroundKeepAlive = !settings.backgroundKeepAlive))
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Background Keep-Alive",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Prevent the OS from freezing widget animations and track updates while Spotify plays",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.backgroundKeepAlive,
+                    onCheckedChange = { checked ->
+                        applySettings(settings.copy(backgroundKeepAlive = checked))
                     }
                 )
             }
@@ -533,45 +599,24 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-            SliderHeaderWithReset(
-                label = "Animation Tick Rate",
-                valueText = if (settings.tickRateFps == WidgetPrefs.DEFAULT_TICK_RATE_FPS) {
-                    "${settings.tickRateFps} fps (Default)"
-                } else {
-                    "${settings.tickRateFps} fps"
+            TickRateSliderBlock(
+                label = "Progress Animation Tick Rate",
+                subtitle = "Controls smoothness vs battery usage for animated progress bar styles while playing with screen on",
+                fps = settings.tickRateFps,
+                defaultFps = WidgetPrefs.DEFAULT_TICK_RATE_FPS,
+                onFpsChange = { fps, push ->
+                    applySettings(settings.copy(tickRateFps = fps), pushToWidget = push)
                 },
-                showReset = settings.tickRateFps != WidgetPrefs.DEFAULT_TICK_RATE_FPS,
-                onReset = {
-                    applySettings(settings.copy(tickRateFps = WidgetPrefs.DEFAULT_TICK_RATE_FPS))
-                }
+                onChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) }
             )
-            Text(
-                text = "Controls smoothness vs battery usage while playing with screen on (applies to wave & flowing gradient)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Slider(
-                value = settings.tickRateFps.toFloat(),
-                onValueChange = { value ->
-                    applySettings(
-                        settings.copy(
-                            tickRateFps = value.roundToInt().coerceIn(
-                                WidgetPrefs.MIN_TICK_RATE_FPS,
-                                WidgetPrefs.MAX_TICK_RATE_FPS
-                            )
-                        ),
-                        pushToWidget = false
-                    )
-                },
-                onValueChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) },
-                valueRange = WidgetPrefs.MIN_TICK_RATE_FPS.toFloat()..WidgetPrefs.MAX_TICK_RATE_FPS.toFloat()
-            )
-            SliderBoundsRow("Battery Saver (1 fps)", "Default (25 fps)", "Max (30 fps)")
         }
 
         // 4. Collapsible Background & Blur Theme
-        val bgSummary = settings.gradientStyle.title.removeSuffix(" (Current)")
+        val bgSummary = if (settings.gradientStyle == GradientStyle.FLOWING) {
+            "Flowing Album \u2022 ${settings.flowingGradientTickRateFps} fps"
+        } else {
+            settings.gradientStyle.title.removeSuffix(" (Current)")
+        }
         CollapsibleSectionCard(
             title = "Background & Blur Theme",
             summary = bgSummary,
@@ -619,6 +664,19 @@ fun WidgetSettingsScreen(modifier: Modifier = Modifier) {
                         valueRange = WidgetPrefs.MIN_FLOWING_GRADIENT_SPEED..WidgetPrefs.MAX_FLOWING_GRADIENT_SPEED
                     )
                     SliderBoundsRow("Slow (0.25x)", "Normal (1x)", "Fast (3x)")
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                    TickRateSliderBlock(
+                        label = "Flowing Gradient Tick Rate",
+                        subtitle = "Controls update frame rate vs battery usage independently for the flowing gradient",
+                        fps = settings.flowingGradientTickRateFps,
+                        defaultFps = WidgetPrefs.DEFAULT_FLOWING_GRADIENT_TICK_RATE_FPS,
+                        onFpsChange = { fps, push ->
+                            applySettings(settings.copy(flowingGradientTickRateFps = fps), pushToWidget = push)
+                        },
+                        onChangeFinished = { WidgetPrefs.notifyWidgetUpdated(context) }
+                    )
                 }
             }
 
@@ -1021,6 +1079,42 @@ private fun SliderHeaderWithReset(
 }
 
 @Composable
+private fun TickRateSliderBlock(
+    label: String,
+    subtitle: String,
+    fps: Int,
+    defaultFps: Int,
+    onFpsChange: (Int, Boolean) -> Unit,
+    onChangeFinished: () -> Unit
+) {
+    SliderHeaderWithReset(
+        label = label,
+        valueText = if (fps == defaultFps) "$fps fps (Default)" else "$fps fps",
+        showReset = fps != defaultFps,
+        onReset = { onFpsChange(defaultFps, true) }
+    )
+    Text(
+        text = subtitle,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    Slider(
+        value = fps.toFloat(),
+        onValueChange = { value ->
+            val clamped = value.roundToInt().coerceIn(
+                WidgetPrefs.MIN_TICK_RATE_FPS,
+                WidgetPrefs.MAX_TICK_RATE_FPS
+            )
+            onFpsChange(clamped, false)
+        },
+        onValueChangeFinished = onChangeFinished,
+        valueRange = WidgetPrefs.MIN_TICK_RATE_FPS.toFloat()..WidgetPrefs.MAX_TICK_RATE_FPS.toFloat()
+    )
+    SliderBoundsRow("Battery Saver (1 fps)", "Default ($defaultFps fps)", "Max (30 fps)")
+}
+
+@Composable
 private fun SliderBoundsRow(left: String, center: String?, right: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1264,6 +1358,8 @@ private fun loadLivePreviewSnapshot(context: Context): PreviewTrackSnapshot {
     val liveTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
     val liveArtist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
     val liveArt = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+        ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+        ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
     val liveDuration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
     val liveMediaId = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
 
@@ -1331,6 +1427,8 @@ private fun WidgetLivePreview(
 ) {
     val context = LocalContext.current
     val radius = settings.cornerRadiusDp.dp
+    var previewLyricsOpen by rememberSaveable { mutableStateOf(false) }
+    val showLyricsInPreview = settings.enableLyrics && previewLyricsOpen
 
     val dynamicColors = remember(snapshot.albumArt, settings.gradientStyle, snapshot.isSampleFallback) {
         if (snapshot.albumArt != null) {
@@ -1343,7 +1441,7 @@ private fun WidgetLivePreview(
     val c2 = dynamicColors?.let { Color(it.color2) } ?: Color(settings.gradientStyle.previewColor2)
     val c3 = dynamicColors?.let { Color(it.color3) } ?: Color(settings.gradientStyle.previewColor3)
 
-    val wallpaperPreviewData: Pair<ImageBitmap, Boolean>? = remember(
+    val wallpaperPreviewData: Triple<ImageBitmap, Boolean, Bitmap>? = remember(
         settings.gradientStyle,
         settings.wallpaperOffsetX,
         settings.wallpaperOffsetY,
@@ -1371,7 +1469,7 @@ private fun WidgetLivePreview(
                 val r = (12f * settings.wallpaperBlurStrength).roundToInt().coerceIn(4, 24)
                 val s = (6.0f * settings.wallpaperBlurStrength).coerceIn(2.0f, 12.0f)
                 val blurred = WidgetRenderer.gaussianBlur(crop, radius = r, sigma = s)
-                blurred.asImageBitmap() to isDark
+                Triple(blurred.asImageBitmap(), isDark, crop)
             } else {
                 null
             }
@@ -1394,23 +1492,46 @@ private fun WidgetLivePreview(
         }
     }
 
+    val sampleBaseColors = remember {
+        WidgetColors(
+            color1 = 0xFF5A4E1A.toInt(),
+            color2 = 0xFFD9B618.toInt(),
+            color3 = 0xFF1E1B10.toInt(),
+            textColor = android.graphics.Color.WHITE,
+            subTextColor = 0xFFDDDDDD.toInt(),
+            buttonColor = 0xFFFFDE38.toInt(),
+            progressFillColor = 0xFFFFDE38.toInt(),
+            progressTrackColor = 0x45FFFFFF
+        )
+    }
+    val effectivePreviewColors = remember(wallpaperPreviewData, dynamicColors, sampleBaseColors) {
+        val wpCrop = wallpaperPreviewData?.third
+        if (wpCrop != null) {
+            WidgetRenderer.adaptColorsForBackdrop(dynamicColors ?: sampleBaseColors, wpCrop)
+        } else {
+            dynamicColors
+        }
+    }
     val isDarkPreview = wallpaperPreviewData?.second
-        ?: dynamicColors?.let { androidx.core.graphics.ColorUtils.calculateLuminance(it.textColor) > 0.5 }
+        ?: effectivePreviewColors?.let { androidx.core.graphics.ColorUtils.calculateLuminance(it.textColor) > 0.5 }
         ?: true
-    val titleColor = if (wallpaperPreviewData != null) {
-        if (isDarkPreview) Color.White else Color(0xFF141414)
-    } else {
-        dynamicColors?.let { Color(it.textColor) } ?: Color.White
-    }
-    val subColor = if (wallpaperPreviewData != null) {
-        if (isDarkPreview) Color(0xFFDDDDDD) else Color(0xFF3E3E3E)
-    } else {
-        dynamicColors?.let { Color(it.subTextColor) } ?: Color(0xFFDDDDDD)
-    }
-    val accentColor = when {
-        wallpaperPreviewData != null -> titleColor
-        dynamicColors != null -> Color(dynamicColors.buttonColor)
-        else -> Color(0xFFFFDE38)
+    val titleColor = effectivePreviewColors?.let { Color(it.textColor) } ?: Color.White
+    val subColor = effectivePreviewColors?.let { Color(it.subTextColor) } ?: Color(0xFFDDDDDD)
+    val accentColor = effectivePreviewColors?.let { Color(it.buttonColor) } ?: Color(0xFFFFDE38)
+    val overlayAccentColor = remember(snapshot.albumArt, effectivePreviewColors, settings.lyricsControlsPosition) {
+        if (settings.lyricsControlsPosition == LyricsControlsPosition.TOP_LEFT ||
+            settings.lyricsControlsPosition == LyricsControlsPosition.BOTTOM_LEFT
+        ) {
+            val isTop = settings.lyricsControlsPosition == LyricsControlsPosition.TOP_LEFT
+            val (fg, _) = WidgetRenderer.resolveOverlayControlColors(
+                snapshot.albumArt,
+                effectivePreviewColors ?: sampleBaseColors,
+                isTop
+            )
+            Color(fg)
+        } else {
+            accentColor
+        }
     }
     val artImageBitmap = remember(snapshot.albumArt) { snapshot.albumArt?.asImageBitmap() }
 
@@ -1515,23 +1636,46 @@ private fun WidgetLivePreview(
                     topEnd = 0.dp,
                     bottomEnd = 0.dp
                 )
-                if (artImageBitmap != null) {
-                    Image(
-                        bitmap = artImageBitmap,
-                        contentDescription = snapshot.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(artClipShape)
-                    )
-                } else {
-                    SampleAlbumArt(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(artClipShape)
-                    )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(artClipShape)
+                        .clickable(enabled = settings.enableLyrics) {
+                            previewLyricsOpen = !previewLyricsOpen
+                        }
+                ) {
+                    if (artImageBitmap != null) {
+                        Image(
+                            bitmap = artImageBitmap,
+                            contentDescription = snapshot.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        SampleAlbumArt(modifier = Modifier.fillMaxSize())
+                    }
+                    if (showLyricsInPreview &&
+                        (settings.lyricsControlsPosition == LyricsControlsPosition.TOP_LEFT ||
+                            settings.lyricsControlsPosition == LyricsControlsPosition.BOTTOM_LEFT)
+                    ) {
+                        val align = if (settings.lyricsControlsPosition == LyricsControlsPosition.TOP_LEFT) {
+                            Alignment.TopCenter
+                        } else {
+                            Alignment.BottomCenter
+                        }
+                        PreviewCompactButtonsRow(
+                            settings = settings,
+                            isPlaying = snapshot.isPlaying,
+                            accentColor = overlayAccentColor,
+                            sideDp = 20.dp,
+                            centerDp = 26.dp,
+                            gapDp = 4.dp,
+                            modifier = Modifier
+                                .align(align)
+                                .padding(vertical = 8.dp)
+                        )
+                    }
                 }
                 Column(
                     modifier = Modifier
@@ -1546,7 +1690,8 @@ private fun WidgetLivePreview(
                         wavePhase = wavePhase,
                         titleColor = titleColor,
                         subTextColor = subColor,
-                        accentColor = accentColor
+                        accentColor = accentColor,
+                        showLyrics = showLyricsInPreview
                     )
                 }
             }
@@ -1558,21 +1703,45 @@ private fun WidgetLivePreview(
                     .padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (artImageBitmap != null) {
-                    Image(
-                        bitmap = artImageBitmap,
-                        contentDescription = snapshot.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(104.dp)
-                            .clip(RoundedCornerShape(artRadius))
-                    )
-                } else {
-                    SampleAlbumArt(
-                        modifier = Modifier
-                            .size(104.dp)
-                            .clip(RoundedCornerShape(artRadius))
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(104.dp)
+                        .clip(RoundedCornerShape(artRadius))
+                        .clickable(enabled = settings.enableLyrics) {
+                            previewLyricsOpen = !previewLyricsOpen
+                        }
+                ) {
+                    if (artImageBitmap != null) {
+                        Image(
+                            bitmap = artImageBitmap,
+                            contentDescription = snapshot.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        SampleAlbumArt(modifier = Modifier.fillMaxSize())
+                    }
+                    if (showLyricsInPreview &&
+                        (settings.lyricsControlsPosition == LyricsControlsPosition.TOP_LEFT ||
+                            settings.lyricsControlsPosition == LyricsControlsPosition.BOTTOM_LEFT)
+                    ) {
+                        val align = if (settings.lyricsControlsPosition == LyricsControlsPosition.TOP_LEFT) {
+                            Alignment.TopCenter
+                        } else {
+                            Alignment.BottomCenter
+                        }
+                        PreviewCompactButtonsRow(
+                            settings = settings,
+                            isPlaying = snapshot.isPlaying,
+                            accentColor = overlayAccentColor,
+                            sideDp = 20.dp,
+                            centerDp = 26.dp,
+                            gapDp = 4.dp,
+                            modifier = Modifier
+                                .align(align)
+                                .padding(vertical = 6.dp)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.width(16.dp))
                 Column(
@@ -1587,10 +1756,59 @@ private fun WidgetLivePreview(
                         wavePhase = wavePhase,
                         titleColor = titleColor,
                         subTextColor = subColor,
-                        accentColor = accentColor
+                        accentColor = accentColor,
+                        showLyrics = showLyricsInPreview
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PreviewCompactButtonsRow(
+    settings: WidgetSettings,
+    isPlaying: Boolean,
+    accentColor: Color,
+    sideDp: androidx.compose.ui.unit.Dp,
+    centerDp: androidx.compose.ui.unit.Dp,
+    gapDp: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(gapDp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Canvas(modifier = Modifier.size(sideDp).aspectRatio(1f)) {
+            drawPreviewButtonIcon(
+                style = settings.buttonStyle,
+                isPlayPause = false,
+                isPause = false,
+                isPrev = true,
+                accentColor = accentColor,
+                sizePx = size.minDimension
+            )
+        }
+        Canvas(modifier = Modifier.size(centerDp).aspectRatio(1f)) {
+            drawPreviewButtonIcon(
+                style = settings.buttonStyle,
+                isPlayPause = true,
+                isPause = isPlaying,
+                isPrev = false,
+                accentColor = accentColor,
+                sizePx = size.minDimension
+            )
+        }
+        Canvas(modifier = Modifier.size(sideDp).aspectRatio(1f)) {
+            drawPreviewButtonIcon(
+                style = settings.buttonStyle,
+                isPlayPause = false,
+                isPause = false,
+                isPrev = false,
+                accentColor = accentColor,
+                sizePx = size.minDimension
+            )
         }
     }
 }
@@ -1602,7 +1820,8 @@ private fun PreviewInfoAndControls(
     wavePhase: Float,
     titleColor: Color,
     subTextColor: Color,
-    accentColor: Color
+    accentColor: Color,
+    showLyrics: Boolean = false
 ) {
     val isGoogleSans = (settings.widgetFont == WidgetFont.GOOGLE_SANS)
     val activeFont = if (isGoogleSans) {
@@ -1611,24 +1830,42 @@ private fun PreviewInfoAndControls(
         FontFamily.Default
     }
 
-    Text(
-        text = snapshot.title,
-        color = titleColor,
-        fontFamily = activeFont,
-        fontSize = if (isGoogleSans) 18f.sp else 20.sp,
-        fontWeight = if (isGoogleSans) FontWeight.Normal else FontWeight.Medium,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-    )
-    Text(
-        text = snapshot.artist,
-        color = subTextColor,
-        fontFamily = activeFont,
-        fontSize = if (isGoogleSans) 13.sp else 14.sp,
-        fontWeight = FontWeight.Normal,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = snapshot.title,
+                color = titleColor,
+                fontFamily = activeFont,
+                fontSize = if (isGoogleSans) 18f.sp else 20.sp,
+                fontWeight = if (isGoogleSans) FontWeight.Normal else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = snapshot.artist,
+                color = subTextColor,
+                fontFamily = activeFont,
+                fontSize = if (isGoogleSans) 13.sp else 14.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (showLyrics && settings.lyricsControlsPosition == LyricsControlsPosition.TOP_RIGHT) {
+            Spacer(modifier = Modifier.width(6.dp))
+            PreviewCompactButtonsRow(
+                settings = settings,
+                isPlaying = snapshot.isPlaying,
+                accentColor = accentColor,
+                sideDp = 21.dp,
+                centerDp = 27.dp,
+                gapDp = 4.dp
+            )
+        }
+    }
 
     val fraction = if (snapshot.durationMs > 0L) {
         (snapshot.positionMs.toFloat() / snapshot.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1672,48 +1909,53 @@ private fun PreviewInfoAndControls(
         Spacer(modifier = Modifier.height(26.dp))
     }
 
+    if (showLyrics) {
+        if (!settings.showProgressBar) {
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+        if (!settings.showProgressBar) {
+            Text(
+                text = "I said too many things that I can't take back",
+                color = subTextColor.copy(alpha = 0.48f),
+                fontFamily = activeFont,
+                fontSize = if (isGoogleSans) 10.5.sp else 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "And I don't wanna leave with a broken heart",
+            color = titleColor,
+            fontFamily = activeFont,
+            fontSize = if (isGoogleSans) 12.sp else 13.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = "Don't wanna make one wrong move",
+            color = subTextColor.copy(alpha = 0.72f),
+            fontFamily = activeFont,
+            fontSize = if (isGoogleSans) 10.5.sp else 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        return
+    }
+
     val maxSideBtn = if (settings.showProgressBar) 38f else 42f
     val maxCenterBtn = if (settings.showProgressBar) 48f else 54f
     val sideDp = (38f * settings.buttonScale).coerceIn(24f, maxSideBtn).dp
     val centerDp = (50f * settings.buttonScale).coerceIn(32f, maxCenterBtn).dp
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Canvas(modifier = Modifier.size(sideDp).aspectRatio(1f)) {
-            drawPreviewButtonIcon(
-                style = settings.buttonStyle,
-                isPlayPause = false,
-                isPause = false,
-                isPrev = true,
-                accentColor = accentColor,
-                sizePx = size.minDimension
-            )
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Canvas(modifier = Modifier.size(centerDp).aspectRatio(1f)) {
-            drawPreviewButtonIcon(
-                style = settings.buttonStyle,
-                isPlayPause = true,
-                isPause = snapshot.isPlaying,
-                isPrev = false,
-                accentColor = accentColor,
-                sizePx = size.minDimension
-            )
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Canvas(modifier = Modifier.size(sideDp).aspectRatio(1f)) {
-            drawPreviewButtonIcon(
-                style = settings.buttonStyle,
-                isPlayPause = false,
-                isPause = false,
-                isPrev = false,
-                accentColor = accentColor,
-                sizePx = size.minDimension
-            )
-        }
-    }
+    PreviewCompactButtonsRow(
+        settings = settings,
+        isPlaying = snapshot.isPlaying,
+        accentColor = accentColor,
+        sideDp = sideDp,
+        centerDp = centerDp,
+        gapDp = 12.dp,
+        modifier = Modifier.fillMaxWidth()
+    )
 }
 
 @Composable
@@ -2103,6 +2345,71 @@ private fun gradientBrushForStyle(
             radius = 600f
         )
         GradientStyle.DIAGONAL_CLASSIC -> Brush.linearGradient(listOf(c1, c2))
+    }
+}
+
+@Composable
+private fun BatteryOptimizationCard(
+    isUnrestricted: Boolean,
+    onRequestUnrestricted: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = if (isUnrestricted) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.errorContainer
+            }
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isUnrestricted) "Unrestricted Battery Active" else "Allow Unrestricted Battery",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (isUnrestricted) {
+                        "OS won't freeze live animations or album updates"
+                    } else {
+                        "Required on many phones so animations and new songs don't pause in the background"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Button(onClick = onRequestUnrestricted) {
+                Text(if (isUnrestricted) "Settings" else "Allow")
+            }
+        }
+    }
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun openBatteryOptimizationSettings(context: Context) {
+    val directIntent = Intent(
+        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        Uri.parse("package:${context.packageName}")
+    )
+    try {
+        context.startActivity(directIntent)
+    } catch (_: Exception) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Exception) {
+        }
     }
 }
 

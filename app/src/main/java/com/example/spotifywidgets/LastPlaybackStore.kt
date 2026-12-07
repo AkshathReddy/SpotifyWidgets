@@ -53,7 +53,8 @@ object LastPlaybackStore {
 
         val appCtx = context.applicationContext
         val p = prefs(appCtx)
-        val artSig = "$title|$artist|${albumArt?.width ?: 0}x${albumArt?.height ?: 0}|${mediaId ?: ""}"
+        val pixelSig = SpotifySessionController.computeArtSignature(albumArt)
+        val artSig = "$title|$artist|$pixelSig|${mediaId ?: ""}"
 
         p.edit()
             .putString(KEY_TITLE, title)

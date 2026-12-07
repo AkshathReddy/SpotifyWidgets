@@ -67,7 +67,19 @@ class WidgetRendererTest {
         assertEquals(1.0f, defaults.buttonScale, 0.001f)
         assertEquals(1.0f, defaults.flowingGradientSpeed, 0.001f)
         assertFalse(defaults.enableLyrics)
+        assertTrue(defaults.backgroundKeepAlive)
+        assertEquals(0L, SpotifySessionController.computeArtSignature(null))
+        assertEquals(LyricsControlsPosition.TOP_LEFT, defaults.lyricsControlsPosition)
+        assertEquals(LyricsControlsPosition.TOP_RIGHT, LyricsControlsPosition.fromId("top_right"))
+        assertEquals(LyricsControlsPosition.TOP_LEFT, LyricsControlsPosition.fromId("top_left"))
+        assertEquals(LyricsControlsPosition.BOTTOM_LEFT, LyricsControlsPosition.fromId("bottom_left"))
+        assertEquals(LyricsControlsPosition.TOP_LEFT, LyricsControlsPosition.fromId(null))
+        assertEquals(3, LyricsControlsPosition.entries.size)
         assertEquals(25, defaults.tickRateFps)
+        assertEquals(25, defaults.flowingGradientTickRateFps)
+        val splitRates = defaults.copy(tickRateFps = 5, flowingGradientTickRateFps = 20)
+        assertEquals(5, splitRates.tickRateFps)
+        assertEquals(20, splitRates.flowingGradientTickRateFps)
         assertTrue(GradientStyle.FLOWING.isAnimated)
         assertFalse(GradientStyle.GLASSY_BLUR.isAnimated)
         assertFalse(GradientStyle.GLASSY_GAUSSIAN.isAnimated)
@@ -123,11 +135,18 @@ class WidgetRendererTest {
                 nowElapsedMs = 10_000L
             )
         )
-        assertFalse(
+        assertTrue(
             SpotifySessionController.shouldAnimatePlayback(
                 state = PlaybackState.STATE_BUFFERING,
                 lastPlayingElapsedMs = 5_000L,
                 nowElapsedMs = 10_000L
+            )
+        )
+        assertFalse(
+            SpotifySessionController.shouldAnimatePlayback(
+                state = PlaybackState.STATE_BUFFERING,
+                lastPlayingElapsedMs = 5_000L,
+                nowElapsedMs = 20_000L
             )
         )
         assertFalse(
